@@ -509,13 +509,51 @@ class TestDistributionAndAppcast(unittest.TestCase):
             self.assertIn("https://github.com/custom-owner/relstub/releases", guide_text)
             self.assertIn("Apple Developer Program", guide_text)
             self.assertNotIn("xattr", guide_text)
+            # No legacy purple/indigo accents; uses Living Teal theme & authentic macOS visual mockups
+            for banned_hex in ("#2f5bea", "#6c8eff", "#eef2ff", "#1e2845"):
+                self.assertNotIn(banned_hex, guide_text.lower())
+            self.assertIn("#007d79", guide_text.lower())
+            self.assertIn('class="mac-finder"', guide_text)
+            self.assertIn('class="mac-alert"', guide_text)
+            self.assertIn('class="mac-settings"', guide_text)
+            self.assertIn("data-trouble=", guide_text)
 
-            # Notarized mode omits self-signed Community warning
+            # Notarized mode omits self-signed Community warning and Gatekeeper steps
             dev_guide = root / "HelpDev.html"
             _write_offline_install_guide(dev_guide, "Rel Stub", "custom-owner/relstub", notarized=True)
-            self.assertNotIn("免费社区版", dev_guide.read_text(encoding="utf-8"))
+            dev_text = dev_guide.read_text(encoding="utf-8")
+            self.assertNotIn("免费社区版", dev_text)
+            self.assertNotIn('class="mac-alert"', dev_text)
+            self.assertNotIn('class="mac-settings"', dev_text)
+            self.assertIn('class="mac-finder"', dev_text)
+            self.assertIn('class="app-squircle', dev_text)
 
-            # Execute embedded JS in Node to verify out-of-order async completion + read failure + language switch
+            # Valid icon embeds an offline PNG data URI; unreadable stub or symlinked icon falls back cleanly
+            from macos_app_kit.dmg_packager import _write_solid_png
+
+            real_icon = root / "AppIcon.png"
+            _write_solid_png(real_icon, 64, 64, (13, 148, 136))
+            icon_guide = root / "HelpWithIcon.html"
+            _write_offline_install_guide(icon_guide, "Rel Stub", "custom-owner/relstub", notarized=False, icon_path=real_icon)
+            icon_text = icon_guide.read_text(encoding="utf-8")
+            self.assertIn('src="data:image/png;base64,', icon_text)
+            self.assertNotIn('<div class="app-squircle', icon_text)
+
+            bad_icon = root / "BadIcon.icns"
+            bad_icon.write_bytes(b"not-a-valid-icon")
+            fallback_guide = root / "HelpFallback.html"
+            _write_offline_install_guide(fallback_guide, "Rel Stub", "custom-owner/relstub", notarized=False, icon_path=bad_icon)
+            fallback_text = fallback_guide.read_text(encoding="utf-8")
+            self.assertNotIn("data:image/png;base64,", fallback_text)
+            self.assertIn('<div class="app-squircle', fallback_text)
+
+            link_icon = root / "LinkIcon.png"
+            link_icon.symlink_to(real_icon)
+            symlink_guide = root / "HelpSymlink.html"
+            _write_offline_install_guide(symlink_guide, "Rel Stub", "custom-owner/relstub", notarized=False, icon_path=link_icon)
+            self.assertNotIn("data:image/png;base64,", symlink_guide.read_text(encoding="utf-8"))
+
+            # Execute embedded JS in Node to verify out-of-order async completion + read failure + language switch + smart paste
             import re as _re
 
             js_body = _re.search(r"<script>(.*?)</script>", guide_text, _re.S).group(1)
@@ -524,29 +562,36 @@ class TestDistributionAndAppcast(unittest.TestCase):
                 f"""import crypto from "node:crypto";
 let activeLang = "zh";
 const elems = {{
-  expected: {{ value: "", addEventListener() {{}} }},
+  expected: {{ value: "", placeholder: "", addEventListener() {{}} }},
+  "sha-hint": {{ className: "", textContent: "" }},
   verdict: {{ className: "", textContent: "", innerHTML: "" }},
   dropzone: {{ classList: {{ add(){{}}, remove(){{}} }}, addEventListener() {{}} }},
   picker: {{ addEventListener() {{}} }},
-  "btn-zh": {{ classList: {{ toggle(){{}} }} }},
-  "btn-en": {{ classList: {{ toggle(){{}} }} }},
+  "btn-zh": {{ classList: {{ toggle(){{}} }}, setAttribute() {{}} }},
+  "btn-en": {{ classList: {{ toggle(){{}} }}, setAttribute() {{}} }},
 }};
 Object.defineProperty(globalThis, "navigator", {{ value: {{ language: "zh-CN" }}, configurable: true }});
 globalThis.document = {{
   documentElement: {{
-    setAttribute(k, v) {{ activeLang = v; }},
+    lang: "zh-CN",
+    setAttribute(k, v) {{ if (k === "data-active-lang") activeLang = v; }},
     getAttribute() {{ return activeLang; }},
   }},
   getElementById(id) {{ return elems[id]; }},
+  querySelectorAll() {{ return []; }},
 }};
 if (!globalThis.crypto) globalThis.crypto = crypto.webcrypto;
 {js_body}
 
-// 1. Out-of-order async race: file1 (valid) finishes AFTER file2 (bad) -> must keep bad verdict!
+// 1. Smart paste extraction from full Release Notes line + mismatch side-by-side diff
 const goodBuf = new TextEncoder().encode("good-dmg").buffer;
 const badBuf = new TextEncoder().encode("bad-dmg").buffer;
 const goodHex = crypto.createHash("sha256").update("good-dmg").digest("hex");
-elems.expected.value = goodHex;
+elems.expected.value = "SHA256: " + goodHex.toUpperCase() + "  Rel Stub-1.0.0.dmg";
+updateShaHint();
+if (!elems["sha-hint"].className.includes("visible")) throw new Error("expected smart paste hint to show");
+
+// 2. Out-of-order async race: file1 (valid) finishes AFTER file2 (bad) -> must keep bad verdict + show diff!
 let resolveSlow;
 const slowGood = {{ name: "App.dmg", arrayBuffer: () => new Promise(r => {{ resolveSlow = () => r(goodBuf); }}) }};
 const fastBad = {{ name: "App.dmg", arrayBuffer: async () => badBuf }};
@@ -556,8 +601,9 @@ await p2;
 resolveSlow();
 await p1;
 if (elems.verdict.className !== "verdict bad") throw new Error("async race overwrote bad with " + elems.verdict.className);
+if (!elems.verdict.innerHTML.includes("hash-diff")) throw new Error("mismatch verdict missing expected/actual diff");
 
-// 2. Read failure after a previous success, followed by language switch -> must STAY error (never resurrect old success!)
+// 3. Read failure after a previous success, followed by language switch -> must STAY error (never resurrect old success!)
 await hashFile({{ name: "App.dmg", arrayBuffer: async () => goodBuf }});
 if (elems.verdict.className !== "verdict ok") throw new Error("expected ok before error test");
 await hashFile({{ name: "App.dmg", arrayBuffer: async () => {{ throw new Error("read denied"); }} }});
@@ -565,6 +611,9 @@ if (elems.verdict.className !== "verdict bad") throw new Error("expected error c
 setLang("en");
 if (elems.verdict.className !== "verdict bad" || !elems.verdict.textContent.includes("could not read")) {{
   throw new Error("language switch resurrected old state: " + elems.verdict.className + " / " + elems.verdict.textContent);
+}}
+if (!elems.expected.placeholder.includes("Paste")) {{
+  throw new Error("expected placeholder did not switch to English");
 }}
 console.log("GUIDE_JS_RACE_AND_ERROR_OK");
 """,
