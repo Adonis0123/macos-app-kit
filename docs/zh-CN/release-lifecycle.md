@@ -6,6 +6,10 @@
 
 ## 1. 全链路一张图
 
+2 分 40 秒中文配音讲解视频：
+
+https://github.com/user-attachments/assets/b745883c-4fff-4bb4-9136-e0f20380225e
+
 所有路径都先经过 `bundle`，产出签好名的 `.app`。从这里分两条路：装给自己用，或者封成安装包发给别人。
 
 ```mermaid

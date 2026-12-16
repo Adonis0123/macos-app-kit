@@ -26,6 +26,10 @@ npx skills add Adonis0123/macos-app-kit
 
 ## Workflow Overview: Dev, Local Packaging, and Release
 
+2m40s walkthrough video (Chinese narration & captions, covering `preview`, `bundle`, `install-dev`, the three independent credentials, dual-track releases, and human handoffs):
+
+https://github.com/user-attachments/assets/b745883c-4fff-4bb4-9136-e0f20380225e
+
 Local development and public releases share the same upstream step: `bundle` compiles, scrubs, and signs the `.app`. From there the path splits into installing for yourself vs. packaging for users:
 
 ```mermaid

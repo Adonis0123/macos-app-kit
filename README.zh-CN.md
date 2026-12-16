@@ -26,6 +26,10 @@ npx skills add Adonis0123/macos-app-kit
 
 ## 本地打包与发版关系总览
 
+2 分 40 秒中文配音讲解视频（涵盖 `preview`、`bundle`、`install-dev`、三套凭证、双轨发版与人机边界）：
+
+https://github.com/user-attachments/assets/b745883c-4fff-4bb4-9136-e0f20380225e
+
 日常开发和对外发版都从 `bundle` 起步。它把源码编成签好名的 `.app`，再分成「装给自己用」和「封包发给别人」两条路：
 
 ```mermaid

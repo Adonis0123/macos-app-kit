@@ -6,6 +6,10 @@ This guide breaks the Xcode-less macOS build-to-release pipeline into five stand
 
 ## 1. End-to-End Flow
 
+2m40s walkthrough video (Chinese narration & captions):
+
+https://github.com/user-attachments/assets/b745883c-4fff-4bb4-9136-e0f20380225e
+
 Every path shares one upstream step: `bundle`, which compiles, scrubs, and signs the `.app`. From there the flow splits into two destinations: installing locally for yourself, or packaging for everyone else.
 
 ```mermaid
