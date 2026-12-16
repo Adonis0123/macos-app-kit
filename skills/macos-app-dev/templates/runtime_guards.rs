@@ -1,0 +1,65 @@
+// Template: Runtime installation & owner-only file guards for Rust macOS apps (std-only).
+// Citations: F-04 (0700/0600 owner-only storage), F-10 (App Translocation / read-only volume deferral).
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallIssue {
+    Translocated,
+    ReadOnlyVolume,
+}
+
+/// Detect whether the running `.app` is inside Gatekeeper AppTranslocation or mounted read-only (e.g. a DMG).
+pub fn detect_install_issue(executable_path: &Path) -> Option<InstallIssue> {
+    if executable_path
+        .components()
+        .any(|c| c == Component::Normal("AppTranslocation".as_ref()))
+    {
+        return Some(InstallIssue::Translocated);
+    }
+
+    // Heuristic check for read-only `/Volumes/...` disk images without extra crates;
+    // pair with `statfs` (`MNT_RDONLY`) in production if checking custom read-only mounts.
+    let mut parts = executable_path.components();
+    if matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::RootDir), Some(Component::Normal(p))) if p == "Volumes"
+    ) {
+        if let Some(bundle_dir) = executable_path.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) {
+            let probe = bundle_dir.join(".write_probe_unused");
+            if OpenOptions::new().write(true).create_new(true).open(&probe).is_err() {
+                return Some(InstallIssue::ReadOnlyVolume);
+            }
+            let _ = fs::remove_file(&probe);
+        }
+    }
+
+    None
+}
+
+/// Write sensitive bytes atomically into `~/Library/Application Support/<app_folder>/` with `0700` dir and `0600` file modes (F-04).
+pub fn write_owner_only_secret(dir: &Path, file_name: &str, payload: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+
+    let tmp_path: PathBuf = dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+    }
+
+    let final_path = dir.join(file_name);
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}

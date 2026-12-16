@@ -1,0 +1,115 @@
+# Parameterized Developer ID release workflow for macos-app-kit consumers.
+# Copy to .github/workflows/release.yml and replace placeholder paths if customized.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  MACOS_APP_NOTARIZE: "1"
+  MACOS_APP_RELEASE_REPOSITORY: ${{ github.repository }}
+
+jobs:
+  release:
+    if: vars.ENABLE_NOTARIZED_RELEASE == 'true' || vars.SPARKLE_PUBLIC_ED_KEY != ''
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Build numbers use full commit count for monotonic Sparkle comparison.
+
+      - name: Check configuration
+        env:
+          CERT: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_BASE64: ${{ secrets.NOTARY_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          missing=0
+          for name in CERT CERT_PASSWORD SIGN_IDENTITY NOTARY_KEY_BASE64 NOTARY_KEY_ID NOTARY_ISSUER; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::$name is not configured"
+              missing=1
+            fi
+          done
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::tag $GITHUB_REF_NAME must match vX.Y.Z"; missing=1; }
+          [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]] \
+            || { echo "::error::Automated CI releases require a Developer ID Application certificate"; missing=1; }
+          exit "$missing"
+
+      - name: Select Command Line Tools
+        run: |
+          sudo xcode-select --switch /Library/Developer/CommandLineTools
+          swift --version
+          python3 -c 'import sys; sys.exit("Python 3.11+ required") if sys.version_info < (3, 11) else None'
+          xcrun --find notarytool
+          xcrun --find stapler
+
+      - name: Import signing certificate into temporary keychain
+        env:
+          CERT: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/app-signing.keychain-db"
+          echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/cert.p12"' EXIT
+          printf '%s' "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security find-identity -p codesigning "$KEYCHAIN" | grep -Fq -- "$SIGN_IDENTITY" \
+            || { echo "::error::Signing identity not found"; exit 1; }
+
+      - name: Build, bundle, package, notarize, and verify
+        env:
+          MACOS_APP_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_APP_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
+          NOTARY_KEY_BASE64: ${{ secrets.NOTARY_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export MACOS_APP_VERSION="${GITHUB_REF_NAME#v}"
+          DEV_CLI=".agents/skills/macos-app-dev/scripts/macos-dev.py"
+          REL_CLI=".agents/skills/macos-app-release/scripts/macos-release.py"
+          python3 "$DEV_CLI" bundle --require-universal
+          APP_PATH="$(python3 "$DEV_CLI" print-app-path)"
+          python3 "$REL_CLI" notarize "$APP_PATH"
+          syspolicy_check distribution "$APP_PATH"
+          python3 "$REL_CLI" package-dmg
+          VER_DMG="$(python3 "$REL_CLI" print-versioned-dmg)"
+          python3 "$REL_CLI" notarize "$VER_DMG"
+          spctl -a -t open -vvv --context context:primary-signature "$VER_DMG"
+          if [[ -n "${SPARKLE_ED_PRIVATE_KEY:-}" ]]; then
+            printf '%s\n' "$SPARKLE_ED_PRIVATE_KEY" | env -u SPARKLE_ED_PRIVATE_KEY python3 "$REL_CLI" make-appcast
+          fi
+          python3 "$REL_CLI" prepare-release "$GITHUB_REF_NAME"
+
+      - name: Delete temporary keychain
+        if: always()
+        run: |
+          if [[ -n "${KEYCHAIN:-}" ]]; then
+            security delete-keychain "$KEYCHAIN" || true
+          fi

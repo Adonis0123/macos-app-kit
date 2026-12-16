@@ -1,0 +1,81 @@
+// Template: Runtime installation & secret storage guards for Xcode-less macOS Swift apps.
+// Citations: F-04 (owner-only 0700/0600 file secrets without Team ID), F-07 (ppid == 1), F-10 (App Translocation).
+
+import Foundation
+
+public enum AppInstallGuard {
+    public enum InstallIssue: Equatable {
+        case readOnlyVolume
+        case translocated
+    }
+
+    public static func detectInstallIssue(bundleURL: URL = Bundle.main.bundleURL) -> InstallIssue? {
+        if bundleURL.pathComponents.contains("AppTranslocation") {
+            return .translocated
+        }
+        let isReadOnly = (try? bundleURL.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
+        return isReadOnly ? .readOnlyVolume : nil
+    }
+
+    /// Defer TCC permission prompts, login-item registration, and update checks when launched from a DMG or translocated path.
+    public static var shouldDeferSystemIntegration: Bool {
+        detectInstallIssue() != nil
+    }
+
+    /// Check whether this GUI process was launched cleanly via Launch Services rather than as a raw CLI child.
+    public static func isIndependentBundleProcess(expectedBundleID: String, previewBundleID: String? = nil, allowPreview: Bool = false) -> Bool {
+        guard getppid() == 1,
+              let identifier = Bundle.main.bundleIdentifier,
+              !identifier.isEmpty,
+              Bundle.main.bundleURL.pathExtension == "app" else {
+            return false
+        }
+        if allowPreview, let previewBundleID {
+            return identifier == expectedBundleID || identifier == previewBundleID
+        }
+        return identifier == expectedBundleID
+    }
+}
+
+/// Owner-only file secret store (`0700` dir, `0600` atomic write) to prevent Keychain prompts after self-signed updates (F-04).
+public final class OwnerOnlySecretStore {
+    private let fileURL: URL
+    private let lock = NSLock()
+
+    public init(appFolderName: String, fileName: String = "secrets.json") {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        self.fileURL = base
+            .appendingPathComponent(appFolderName, isDirectory: true)
+            .appendingPathComponent(fileName)
+    }
+
+    public func readAll() throws -> [String: String] {
+        try lock.withLock {
+            guard let data = try? Data(contentsOf: fileURL) else { return [:] }
+            return try JSONDecoder().decode([String: String].self, from: data)
+        }
+    }
+
+    public func set(_ value: String?, forKey key: String) throws {
+        try lock.withLock {
+            var values = (try? Data(contentsOf: fileURL)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+            values[key] = value
+            let fm = FileManager.default
+            let folder = fileURL.deletingLastPathComponent()
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(values)
+            let tmpURL = folder.appendingPathComponent(".\(fileURL.lastPathComponent).\(UUID().uuidString)")
+            guard fm.createFile(atPath: tmpURL.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            if rename(tmpURL.path, fileURL.path) != 0 {
+                try? fm.removeItem(at: tmpURL)
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+    }
+}

@@ -1,0 +1,78 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Adonis0123/macos-app-kit/main/schemas/macos-app.v1.schema.json",
+  "version": 1,
+  "app": {
+    "name": "ExampleSwitcher",
+    "bundleId": "app.example.switcher",
+    "minMacOS": "14.0",
+    "archs": ["arm64", "x86_64"],
+    "infoPlist": "Resources/Info.plist",
+    "resourcesDir": "Resources",
+    "icon": "target/ExampleSwitcher.icns",
+    "repository": "example-owner/example-switcher"
+  },
+  "build": {
+    "adapter": "cargo",
+    "packageDir": ".",
+    "cargo": {
+      "workspace": true,
+      "locked": true,
+      "profile": "release",
+      "remapPathPrefixes": true
+    },
+    "mainExecutable": {
+      "name": "example-switcher",
+      "source": "target/release/example-switcher",
+      "bundleSubdir": "MacOS"
+    },
+    "nestedApps": [
+      {
+        "name": "ExampleSwitcherPanel",
+        "bundleId": "app.example.switcher.panel",
+        "bundleSubdir": "Helpers",
+        "displayName": "ExampleSwitcher",
+        "lsuiElement": false,
+        "lifecycle": "onDemand",
+        "icon": "target/ExampleSwitcher.icns",
+        "executable": {
+          "name": "example-switcher-panel",
+          "source": "target/release/example-switcher-panel"
+        }
+      }
+    ],
+    "licenses": [
+      { "source": "LICENSE", "dest": "ExampleSwitcher.txt" }
+    ],
+    "buildNumberOffset": 0
+  },
+  "signing": {
+    "defaultIdentity": "ExampleSwitcher Self-Signed Code Signing",
+    "communityDisableLibraryValidation": true,
+    "rejectLeakedPaths": true
+  },
+  "permissions": [
+    {
+      "name": "Accessibility",
+      "tccService": "kTCCServiceAccessibility",
+      "optional": true,
+      "appliesTo": "main",
+      "featureCondition": "Needed only when browser address-bar detection is turned on."
+    }
+  ],
+  "preview": {
+    "enabled": false
+  },
+  "updates": {
+    "enabled": false
+  },
+  "packaging": {
+    "dmg": {
+      "includeOfflineGuide": true
+    },
+    "homebrewCask": {
+      "enabled": true,
+      "token": "example-switcher",
+      "desc": "Fast native helper daemon with on-demand panel app"
+    }
+  }
+}

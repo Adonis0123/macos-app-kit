@@ -1,0 +1,60 @@
+# macos-app-kit
+
+[English](README.md)
+
+最后核验：2026-12-15
+
+一套可复用的黄金路径（Golden Path）Agent 技能与零外部依赖脚本，用于脱离 Xcode 开发、签名、预览与直发原生 macOS 应用（支持 `SwiftPM + Command Line Tools`、`Cargo` 以及混合多二进制 / 嵌套 `.app` 结构）。
+
+## 安装
+
+安装全部两个技能（`macos-app-dev` 和 `macos-app-release`）：
+
+```sh
+npx skills add Adonis0123/macos-app-kit
+```
+
+- 只装其中一项：`npx skills add Adonis0123/macos-app-kit --skill macos-app-dev`（或 `--skill macos-app-release`）（`F-16`）
+- Claude Code 插件安装：
+
+```text
+/plugin marketplace add Adonis0123/macos-app-kit
+/plugin install macos-app-kit@macos-app-kit
+```
+
+- 如果你的仓库本身已有 `skills/` 目录，`npx skills add` 可能会往里面生成链接；在 `.gitignore` 中加上无尾斜杠的 `skills/macos-app-dev` 和 `skills/macos-app-release` 即可忽略。
+
+## 技能分工
+
+| 技能 | 适用阶段 | 核心能力 |
+| --- | --- | --- |
+| [macos-app-dev](skills/macos-app-dev/SKILL.md) | 日常构建与本机安装 | 推断项目配置、初始化长期自签证书（`F-02`、`F-03`）、CLT 与 `AppTranslocation` 运行时守卫模板（`F-01`、`F-04`、`F-10`）、清洗 `LC_RPATH` 与 `$HOME`/`CARGO_HOME` 路径泄露（`F-09`、`F-17`）、由内向外签名（`F-05`、`F-06`）、隔离 `.preview` 快照对比（`F-07`、`F-08`）、多进程事务化 `install-dev` 与只读 `TCC.db` 检查 |
+| [macos-app-release](skills/macos-app-release/SKILL.md) | 打包与双轨发版 | 锁哈希 `dmgbuild` 制作无 Finder 干扰的 DMG 与 `ditto` 校验 ZIP（`F-11`）、严格 `syspolicy_check` 与 Gatekeeper 判定（`F-12`）、洁净机摘要绑定 `evidence.plist` 取证（`F-13`）、Apple 公证、Sparkle EdDSA 签名与 Curve25519 验签（`F-14`）、线上旧版渠道连续性校验、Homebrew Cask 渲染（`F-15`） |
+
+## 每项目配置（`.agents/macos-app.json`）
+
+每个接入应用在自己仓库保留一份配置，对应 [macos-app.v1.schema.json](schemas/macos-app.v1.schema.json)。7 个字段同时覆盖单二进制 SwiftPM 应用和多进程 / 嵌套 `.app` 应用：
+
+- `app` — 包名、Bundle ID、最低 macOS 版本、架构、GitHub 仓库
+- `build` — `swiftpm`、`cargo`（自动注入 `--remap-path-prefix`）或 `custom` 适配器、`mainExecutable`、`extraExecutables`、`nestedApps`（例如 `Contents/Helpers/<Panel>.app`）、`frameworks`、`licenses`、`buildNumberOffset`
+- `signing` — 固定证书名、环境变量前缀、`disable-library-validation` 策略（`F-05`）、防路径泄露门禁（`F-17`）
+- `permissions` — 需核查的 TCC 权限列表（支持 `optional` 与归属组件）
+- `preview` — 隔离 `.preview` 场景与调试环境变量
+- `updates` — Sparkle 开关、钥匙串账号与更新源模板
+- `packaging` — DMG 布局和离线安装帮助、Homebrew Cask 配置
+
+配置示例见 [docs/examples/](docs/examples/)。
+
+## 人机交接底线
+
+导入 `.p12` 证书到登录钥匙串、在系统设置授予 TCC 权限（退出码 `2`）、配置 Apple 公证凭证、生成或更换 Sparkle 密钥、推标签和正式发布 GitHub Release 等对外或高敏动作，一律不自动替人执行，而是停下或通过 `handoff.sh` 交给真人在自己的终端确认。
+
+## 事实依据与参考文档
+
+- 每条平台约束均登记在 [docs/facts.md](docs/facts.md)。
+- 技能参考页中文镜像见 [docs/zh-CN/](docs/zh-CN/)。
+- 术语表：[GLOSSARY.md](GLOSSARY.md) · 架构快照：[docs/architecture/2026-12-15-overview.md](docs/architecture/2026-12-15-overview.md)
+
+## 许可证
+
+MIT

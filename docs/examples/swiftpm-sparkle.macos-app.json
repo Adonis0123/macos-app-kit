@@ -1,0 +1,73 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Adonis0123/macos-app-kit/main/schemas/macos-app.v1.schema.json",
+  "version": 1,
+  "app": {
+    "name": "ExampleMenuApp",
+    "bundleId": "io.example.menuapp",
+    "minMacOS": "15.0",
+    "archs": ["arm64", "x86_64"],
+    "infoPlist": "Resources/Info.plist",
+    "resourcesDir": "Resources",
+    "icon": "Resources/AppIcon.icns",
+    "repository": "example-owner/example-menu-app"
+  },
+  "build": {
+    "adapter": "swiftpm",
+    "packageDir": ".",
+    "mainExecutable": {
+      "name": "ExampleMenuApp",
+      "bundleSubdir": "MacOS"
+    },
+    "frameworks": ["Sparkle.framework"],
+    "licenses": [
+      { "source": "LICENSE", "dest": "App.txt" },
+      { "source": "THIRD_PARTY_NOTICES.md", "dest": "ThirdParty.txt" },
+      { "source": ".build/artifacts/sparkle/Sparkle/LICENSE", "dest": "Sparkle.txt" }
+    ],
+    "buildNumberOffset": 0
+  },
+  "signing": {
+    "defaultIdentity": "ExampleMenuApp Self-Signed Code Signing",
+    "envPrefix": "EXAMPLE_APP",
+    "communityDisableLibraryValidation": true
+  },
+  "permissions": [
+    {
+      "name": "Accessibility",
+      "tccService": "kTCCServiceAccessibility",
+      "optional": false
+    },
+    {
+      "name": "Screen Recording",
+      "tccService": "kTCCServiceScreenCapture",
+      "optional": false
+    }
+  ],
+  "preview": {
+    "enabled": true,
+    "bundleIdSuffix": ".preview",
+    "stubEnv": {
+      "EXAMPLE_APP_STUBS": "1"
+    },
+    "sceneEnvVar": "EXAMPLE_APP_DEBUG_SCENE",
+    "darkEnvVar": "EXAMPLE_APP_DEBUG_DARK",
+    "outputEnvVar": "EXAMPLE_APP_PREVIEW_OUTPUT",
+    "leaseEnvVar": "EXAMPLE_APP_PREVIEW_LEASE",
+    "scenes": ["onboarding", "settings"]
+  },
+  "updates": {
+    "enabled": true,
+    "account": "example-menu-app-updates",
+    "sparkleBinDir": ".build/artifacts/sparkle/Sparkle/bin"
+  },
+  "packaging": {
+    "dmg": {
+      "includeOfflineGuide": true
+    },
+    "homebrewCask": {
+      "enabled": true,
+      "token": "example-menu-app",
+      "desc": "Menu-bar utility distributed with dual-track signing"
+    }
+  }
+}

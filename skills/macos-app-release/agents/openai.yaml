@@ -1,0 +1,5 @@
+interface:
+  display_name: "macOS App Release"
+  short_description: "Dual-track macOS app packaging, DMG, notarization, Sparkle feed, and release checks"
+policy:
+  allow_implicit_invocation: false

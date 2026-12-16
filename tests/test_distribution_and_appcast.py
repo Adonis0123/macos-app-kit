@@ -1,0 +1,753 @@
+"""Policy matrix tests for distribution_check and Curve25519 verification via verify-update.swift."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import plistlib
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "shared"))
+
+from macos_app_kit.config import validate_config  # noqa: E402
+from macos_app_kit.distribution_check import (  # noqa: E402
+    DistributionError,
+    assess_policy_and_gatekeeper,
+    check_dmg_distribution,
+    load_attestation_evidence,
+)
+from macos_app_kit.dmg_packager import (  # noqa: E402
+    PackagingError,
+    _write_offline_install_guide,
+    package_dmg_and_zip,
+    promote_files_atomically,
+)
+from macos_app_kit.release_prep import (  # noqa: E402
+    ReleaseError,
+    _check_previous_release_continuity,
+    _verify_release_zip,
+    make_appcast,
+    prepare_release,
+    render_homebrew_cask,
+    render_release_notes,
+)
+
+VERIFY_SWIFT = ROOT / "skills" / "macos-app-release" / "scripts" / "verify-update.swift"
+COLLECT_EVIDENCE_SH = ROOT / "skills" / "macos-app-release" / "scripts" / "collect-distribution-evidence.sh"
+RELEASE_TEMPLATES = ROOT / "skills" / "macos-app-release" / "templates"
+
+
+class TestDistributionAndAppcast(unittest.TestCase):
+    def _proc(self, code: int, data: bytes) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess([], code, data, b"")
+
+    def test_community_and_developer_id_policy_matrix(self) -> None:
+        missing_ticket = json.dumps(
+            {"output": [{"SyspolicyCheckErrorLevel": "Fatal", "SyspolicyCheckShortError": "Notary Ticket Missing"}]}
+        ).encode()
+        generic_deny = plistlib.dumps(
+            {"assessment:verdict": False, "assessment:authority": {"assessment:authority:flags": 0}, "assessment:remote": False}
+        )
+        ok_policy = json.dumps({"output": []}).encode()
+        ok_gate = plistlib.dumps(
+            {"assessment:verdict": True, "assessment:authority": {"assessment:authority:flags": 2}, "assessment:remote": False}
+        )
+
+        # Community allows missing notary ticket + generic spctl denial
+        gate_ok, is_comm_deny = assess_policy_and_gatekeeper(
+            self._proc(70, missing_ticket), self._proc(3, generic_deny), community=True
+        )
+        self.assertFalse(gate_ok)
+        self.assertTrue(is_comm_deny)
+
+        # Developer ID rejects missing notary ticket
+        with self.assertRaises(DistributionError):
+            assess_policy_and_gatekeeper(self._proc(70, missing_ticket), self._proc(3, generic_deny), community=False)
+
+        # XProtect error always blocks even in community mode
+        xprotect_err = json.dumps(
+            {"output": [{"SyspolicyCheckErrorLevel": "Fatal", "SyspolicyCheckShortError": "Internal Xprotect Error"}]}
+        ).encode()
+        with self.assertRaises(DistributionError) as ctx:
+            assess_policy_and_gatekeeper(self._proc(70, xprotect_err), self._proc(3, generic_deny), community=True)
+        self.assertIn("collect-distribution-evidence.sh", str(ctx.exception))
+
+        # Local override blocks even when verdict is true
+        override_gate = plistlib.dumps(
+            {
+                "assessment:verdict": True,
+                "assessment:authority": {"assessment:authority:flags": 0, "assessment:authority:override": "local"},
+            }
+        )
+        with self.assertRaises(DistributionError):
+            assess_policy_and_gatekeeper(self._proc(0, ok_policy), self._proc(0, override_gate), community=False)
+
+        # Clean Developer ID pass
+        gate_ok, is_comm_deny = assess_policy_and_gatekeeper(
+            self._proc(0, ok_policy), self._proc(0, ok_gate), community=False
+        )
+        self.assertTrue(gate_ok)
+        self.assertFalse(is_comm_deny)
+
+        # Duplicate JSON keys in syspolicy_check output must be rejected
+        dup_json = b'{"output": [{"SyspolicyCheckErrorLevel": "Fatal", "SyspolicyCheckShortError": "Bad"}], "output": []}'
+        with self.assertRaises(DistributionError):
+            assess_policy_and_gatekeeper(self._proc(0, dup_json), self._proc(0, ok_gate), community=False)
+
+        # Duplicate plist keys in spctl output must be rejected across UTF-8, BOM UTF-8, and UTF-16
+        dup_plist_str = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<plist version="1.0"><dict>'
+            '<key>assessment:verdict</key><false/>'
+            '<key>assessment:verdict</key><true/>'
+            '<key>assessment:authority</key><dict><key>assessment:authority:flags</key><integer>2</integer></dict>'
+            '</dict></plist>'
+        )
+        for encoded in (
+            dup_plist_str.encode("utf-8"),
+            b"\xef\xbb\xbf" + dup_plist_str.encode("utf-8"),
+            dup_plist_str.replace('encoding="UTF-8"', 'encoding="UTF-16"').encode("utf-16"),
+        ):
+            with self.assertRaises(DistributionError):
+                assess_policy_and_gatekeeper(self._proc(0, ok_policy), self._proc(0, encoded), community=False)
+
+    def test_evidence_plist_digest_and_security_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ev = Path(tmp) / "evidence.plist"
+            good = {
+                "sha256": "abc123",
+                "appName": "AppA.app",
+                "bundleId": "io.example.appa",
+                "appCodeResourcesSha256": "deadbeef",
+                "sip": "System Integrity Protection status: enabled.",
+                "gatekeeper": "assessments enabled",
+                "system": "26.0 (25A000)",
+                "policy": b"{}",
+                "policyStatus": 0,
+                "gate": b"<plist/>",
+                "gateStatus": 0,
+            }
+            ev.write_bytes(plistlib.dumps(good))
+            p, g, os_ver = load_attestation_evidence(
+                ev,
+                "abc123",
+                expected_app_name="AppA.app",
+                expected_bundle_id="io.example.appa",
+                expected_code_resources_sha256="deadbeef",
+            )
+            self.assertEqual(os_ver, "26.0 (25A000)")
+            self.assertEqual(p.returncode, 0)
+            self.assertEqual(g.returncode, 0)
+
+            with self.assertRaises(DistributionError):
+                load_attestation_evidence(ev, "wrong_sha")
+
+            # Cross-app reuse inside same DMG must be rejected on appName, bundleId, and CodeResources hash
+            with self.assertRaises(DistributionError):
+                load_attestation_evidence(ev, "abc123", expected_app_name="AppB.app")
+            with self.assertRaises(DistributionError):
+                load_attestation_evidence(ev, "abc123", expected_bundle_id="io.example.appb")
+            with self.assertRaises(DistributionError):
+                load_attestation_evidence(ev, "abc123", expected_code_resources_sha256="cafebabe")
+
+            # Legacy evidence missing app binding fields must be rejected
+            legacy = {k: v for k, v in good.items() if k not in {"appName", "bundleId", "appCodeResourcesSha256"}}
+            ev.write_bytes(plistlib.dumps(legacy))
+            with self.assertRaises(DistributionError):
+                load_attestation_evidence(ev, "abc123")
+
+            bad_sip = {**good, "sip": "System Integrity Protection status: disabled."}
+            ev.write_bytes(plistlib.dumps(bad_sip))
+            with self.assertRaises(DistributionError):
+                load_attestation_evidence(ev, "abc123")
+
+            # Duplicate XML plist key in evidence.plist must be rejected
+            dup_ev = (
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>sha256</key><string>abc123</string>'
+                b'<key>appName</key><string>AppA.app</string>'
+                b'<key>bundleId</key><string>io.example.wrong</string>'
+                b'<key>bundleId</key><string>io.example.appa</string>'
+                b'<key>appCodeResourcesSha256</key><string>deadbeef</string>'
+                b'<key>sip</key><string>System Integrity Protection status: enabled.</string>'
+                b'<key>gatekeeper</key><string>assessments enabled</string>'
+                b'<key>system</key><string>26.0</string>'
+                b'<key>policy</key><data>e30=</data><key>policyStatus</key><integer>0</integer>'
+                b'<key>gate</key><data>PHBsaXN0Lz4=</data><key>gateStatus</key><integer>0</integer>'
+                b'</dict></plist>'
+            )
+            ev.write_bytes(dup_ev)
+            with self.assertRaises(DistributionError):
+                load_attestation_evidence(ev, "abc123", expected_app_name="AppA.app", expected_bundle_id="io.example.appa")
+
+    def test_dmg_distribution_requires_valid_dmg_codesign_and_blocks_evidence_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dmg = Path(tmp) / "Unsigned-1.0.0.dmg"
+            fake_dmg.write_bytes(b"not-a-signed-dmg")
+            with self.assertRaises(DistributionError) as ctx:
+                check_dmg_distribution(fake_dmg, app_name="Unsigned", community=True)
+            self.assertIn("DMG codesign --verify failed", str(ctx.exception))
+
+            # collect-distribution-evidence.sh must refuse overwriting input DMG with output plist
+            res = subprocess.run(
+                ["bash", str(COLLECT_EVIDENCE_SH), "Unsigned.app", str(fake_dmg), str(fake_dmg)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(fake_dmg.read_bytes(), b"not-a-signed-dmg")
+
+    def test_release_zip_and_reused_appcast_validation_and_continuity_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "Resources").mkdir()
+            (repo / "Resources" / "AppIcon.icns").write_bytes(b"icns\x00\x00\x00\x08")
+            (repo / "Resources" / "Info.plist").write_bytes(
+                plistlib.dumps({
+                    "CFBundleIdentifier": "io.example.relstub",
+                    "CFBundleExecutable": "RelStub",
+                    "CFBundleName": "RelStub",
+                    "CFBundlePackageType": "APPL",
+                    "CFBundleShortVersionString": "1.0.0",
+                    "CFBundleVersion": "10",
+                    "LSMinimumSystemVersion": "15.0",
+                    "SURequireSignedFeed": True,
+                    "SUVerifyUpdateBeforeExtraction": True,
+                    "SUPublicEDKey": base64.b64encode(b"\x01" * 32).decode(),
+                    "SUFeedURL": "https://github.com/example-owner/relstub/releases/latest/download/appcast.xml",
+                })
+            )
+            (repo / "src").mkdir()
+            (repo / "src" / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
+            (repo / "bin").mkdir()
+            subprocess.run(["clang", "-O2", str(repo / "src" / "main.c"), "-o", str(repo / "bin" / "RelStub")], check=True)
+
+            cfg = validate_config({
+                "version": 1,
+                "app": {
+                    "name": "RelStub",
+                    "bundleId": "io.example.relstub",
+                    "minMacOS": "15.0",
+                    "archs": [os.uname().machine],
+                    "repository": "example-owner/relstub",
+                },
+                "build": {
+                    "adapter": "custom",
+                    "command": ["true"],
+                    "mainExecutable": {"name": "RelStub", "source": "bin/RelStub"},
+                },
+                "signing": {"defaultIdentity": "-"},
+                "updates": {"enabled": True, "account": "relstub-default"},
+                "packaging": {"homebrewCask": {"enabled": False}},
+            })
+
+            out_build = root / "build"
+            app_dir = out_build / "app.noindex" / "RelStub.app"
+            (app_dir / "Contents" / "MacOS").mkdir(parents=True)
+            (app_dir / "Contents" / "MacOS" / "RelStub").write_bytes((repo / "bin" / "RelStub").read_bytes())
+            os.chmod(app_dir / "Contents" / "MacOS" / "RelStub", 0o755)
+            (app_dir / "Contents" / "Info.plist").write_bytes((repo / "Resources" / "Info.plist").read_bytes())
+            subprocess.run(["codesign", "--force", "--sign", "-", str(app_dir)], check=True)
+
+            # 1. ZIP without RelStub.app must be rejected
+            wrong_zip = out_build / "RelStub-1.0.0.zip"
+            with zipfile.ZipFile(wrong_zip, "w") as zf:
+                zf.writestr("Other.txt", b"wrong archive")
+            with self.assertRaises(ReleaseError) as ctx_zip:
+                _verify_release_zip(cfg, repo, wrong_zip, app_dir)
+            self.assertIn("does not contain expected bundle", str(ctx_zip.exception))
+
+            # 2. Valid ZIP + invalid/non-XML reused appcast.xml must be rejected by prepare_release
+            subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app_dir), str(wrong_zip)], check=True)
+            fake_dmg = out_build / "RelStub-1.0.0.dmg"
+            fake_dmg.write_bytes(b"dmg-placeholder")
+            (out_build / "appcast.xml").write_text("not xml at all", encoding="utf-8")
+
+            with mock.patch("macos_app_kit.release_prep.check_dmg_distribution", return_value=None):
+                with self.assertRaises(ReleaseError) as ctx_feed:
+                    prepare_release(
+                        cfg,
+                        repo,
+                        tag="v1.0.0",
+                        templates_dir=RELEASE_TEMPLATES,
+                        verify_swift_path=VERIFY_SWIFT,
+                        build_dir=out_build,
+                        skip_github_checks=True,
+                    )
+            self.assertIn("appcast.xml failed consistency/signature verification", str(ctx_feed.exception))
+            self.assertFalse((out_build / "SHA256SUMS.txt").exists())
+
+            # 3. Continuity check must fail when both designated requirements return None (no None == None bypass)
+            with tempfile.TemporaryDirectory() as prev_tmp:
+                prev_zip_path = Path(prev_tmp) / "RelStub-0.9.0.zip"
+                with zipfile.ZipFile(prev_zip_path, "w") as zf:
+                    old_pl = plistlib.loads((app_dir / "Contents" / "Info.plist").read_bytes())
+                    old_pl["CFBundleShortVersionString"] = "0.9.0"
+                    old_pl["CFBundleVersion"] = "9"
+                    zf.writestr("RelStub.app/Contents/Info.plist", plistlib.dumps(old_pl))
+                    zf.writestr("RelStub.app/Contents/MacOS/RelStub", b"fake-bin")
+
+                def fake_gh_check_output(cmd, **kw):
+                    if "list" in cmd:
+                        return "1\n"
+                    return "v0.9.0\n"
+
+                def fake_gh_download(cmd, **kw):
+                    dest_dir = Path(cmd[cmd.index("--dir") + 1])
+                    (dest_dir / "RelStub-0.9.0.zip").write_bytes(prev_zip_path.read_bytes())
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with mock.patch("macos_app_kit.release_prep.subprocess.check_output", side_effect=fake_gh_check_output), \
+                     mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=fake_gh_download), \
+                     mock.patch("macos_app_kit.release_prep.designated_requirement", return_value=None):
+                    with self.assertRaises(ReleaseError) as ctx_cont:
+                        _check_previous_release_continuity(
+                            cfg,
+                            repo="example-owner/relstub",
+                            tag="v1.0.0",
+                            current_info=plistlib.loads((app_dir / "Contents" / "Info.plist").read_bytes()),
+                            current_app=app_dir,
+                            allow_cert_migration=False,
+                        )
+                self.assertIn("Could not read Designated Requirement", str(ctx_cont.exception))
+
+            # 4. make_appcast must prefer explicit private_key_stdin over cfg['updates']['account']
+            sparkle_bin = repo / ".build" / "artifacts" / "sparkle" / "Sparkle" / "bin"
+            sparkle_bin.mkdir(parents=True)
+            (sparkle_bin / "generate_appcast").write_text("#!/bin/sh\n", encoding="utf-8")
+            (sparkle_bin / "sign_update").write_text("#!/bin/sh\n", encoding="utf-8")
+            seen_cmds: list[tuple[list[str], bytes | None]] = []
+
+            def fake_run(cmd, **kw):
+                seen_cmds.append((list(cmd), kw.get("input")))
+                if cmd[0].endswith("generate_appcast"):
+                    out_xml = Path(cmd[cmd.index("-o") + 1])
+                    out_xml.write_text("<rss/>", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=fake_run):
+                make_appcast(
+                    cfg,
+                    repo,
+                    verify_swift_path=VERIFY_SWIFT,
+                    build_dir=out_build,
+                    private_key_stdin="secret-ed-key\n",
+                )
+            gen_calls = [c for c in seen_cmds if c[0][0].endswith("generate_appcast")]
+            self.assertEqual(len(gen_calls), 1)
+            self.assertIn("--ed-key-file", gen_calls[0][0])
+            self.assertNotIn("--account", gen_calls[0][0])
+            self.assertEqual(gen_calls[0][1], b"secret-ed-key")
+
+            # 5. package_dmg_and_zip must not replace existing DMG when ZIP creation fails
+            old_dmg = out_build / "RelStub-1.0.0.dmg"
+            old_zip = out_build / "RelStub-1.0.0.zip"
+            old_dmg.write_bytes(b"old-dmg-v1")
+            old_zip.write_bytes(b"old-zip-v1")
+            orig_subproc_run = subprocess.run
+
+            def fake_dmg_run(cmd, **kw):
+                if cmd and str(cmd[0]).endswith("dmgbuild"):
+                    Path(cmd[-1]).write_bytes(b"new-dmg-v2")
+                    return subprocess.CompletedProcess(cmd, 0)
+                if cmd[:2] == ["diskutil", "image"]:
+                    mnt = Path(cmd[cmd.index("--mountPoint") + 1])
+                    orig_subproc_run(["ditto", str(app_dir), str(mnt / "RelStub.app")], check=True)
+                    (mnt / "Applications").symlink_to("/Applications")
+                    (mnt / ".DS_Store").write_bytes(b"ds")
+                    (mnt / "Help 安装帮助.html").write_text((mnt.parent / "Help 安装帮助.html").read_text(encoding="utf-8"), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0)
+                if cmd[:2] in (["hdiutil", "verify"], ["diskutil", "eject"]):
+                    return subprocess.CompletedProcess(cmd, 0)
+                return orig_subproc_run(cmd, **{k: v for k, v in kw.items()})
+
+            with mock.patch("macos_app_kit.dmg_packager._ensure_dmgbuild_venv", return_value=Path("/fake/dmgbuild")), \
+                 mock.patch("macos_app_kit.dmg_packager.subprocess.run", side_effect=fake_dmg_run), \
+                 mock.patch("macos_app_kit.dmg_packager._build_and_verify_zip", side_effect=PackagingError("zip boom")):
+                with self.assertRaises(PackagingError):
+                    package_dmg_and_zip(cfg, repo, templates_dir=RELEASE_TEMPLATES, build_dir=out_build)
+            self.assertEqual(old_dmg.read_bytes(), b"old-dmg-v1")
+            self.assertEqual(old_zip.read_bytes(), b"old-zip-v1")
+
+            # 6. promote_files_atomically rolls back BOTH files on KeyboardInterrupt between first and second replace
+            stage_a = root / "stage_a"
+            stage_b = root / "stage_b"
+            stage_a.write_bytes(b"new-a")
+            stage_b.write_bytes(b"new-b")
+            tgt_a = root / "tgt_a"
+            tgt_b = root / "tgt_b"
+            tgt_a.write_bytes(b"old-a")
+            tgt_b.write_bytes(b"old-b")
+            orig_rep = os.replace
+            rep_calls = 0
+
+            def interrupt_on_second(src, dst):
+                nonlocal rep_calls
+                rep_calls += 1
+                if rep_calls == 2:
+                    raise KeyboardInterrupt("interrupted between pair replaces")
+                return orig_rep(src, dst)
+
+            with mock.patch("macos_app_kit.dmg_packager.os.replace", side_effect=interrupt_on_second):
+                with self.assertRaises(KeyboardInterrupt):
+                    promote_files_atomically([(stage_a, tgt_a), (stage_b, tgt_b)])
+            self.assertEqual(tgt_a.read_bytes(), b"old-a")
+            self.assertEqual(tgt_b.read_bytes(), b"old-b")
+
+            # 6b. If rollback os.replace itself fails with OSError, recovery backup MUST survive in recovery.noindex!
+            stage_c = root / "stage_c"
+            stage_d = root / "stage_d"
+            stage_c.write_bytes(b"new-c")
+            stage_d.write_bytes(b"new-d")
+            tgt_c = root / "tgt_c"
+            tgt_d = root / "tgt_d"
+            tgt_c.write_bytes(b"old-c")
+            tgt_d.write_bytes(b"old-d")
+            rc_calls = 0
+
+            def fail_second_and_restore_first(src, dst):
+                nonlocal rc_calls
+                rc_calls += 1
+                if rc_calls == 2:
+                    raise KeyboardInterrupt("interrupted at second replace")
+                if dst == tgt_c and str(src).endswith(".previous"):
+                    raise OSError("restore replace failed")
+                return orig_rep(src, dst)
+
+            with mock.patch("macos_app_kit.dmg_packager.os.replace", side_effect=fail_second_and_restore_first):
+                with self.assertRaises(KeyboardInterrupt):
+                    promote_files_atomically([(stage_c, tgt_c), (stage_d, tgt_d)])
+            rec_files = list((root / "recovery.noindex").glob("tgt_c.*.previous"))
+            self.assertEqual(len(rec_files), 1)
+            self.assertEqual(rec_files[0].read_bytes(), b"old-c")
+
+            # 6c. package_dmg_and_zip freezes ONE .app snapshot so mid-packaging edits to app_path cannot split DMG & ZIP
+            snap_build = root / "snap-build"
+            snap_app = snap_build / "app.noindex" / "RelStub.app"
+            subprocess.run(["ditto", str(app_dir), str(snap_app)], check=True)
+            (snap_app / "Contents" / "Resources").mkdir(exist_ok=True)
+            (snap_app / "Contents" / "Resources" / "build-id.txt").write_text("version-A", encoding="utf-8")
+            subprocess.run(["codesign", "--force", "--sign", "-", str(snap_app)], check=True)
+            orig_snap_run = subprocess.run
+
+            def mutate_app_after_dmg_verify(cmd, **kw):
+                if cmd and str(cmd[0]).endswith("dmgbuild"):
+                    Path(cmd[-1]).write_bytes(b"snap-dmg-A")
+                    return subprocess.CompletedProcess(cmd, 0)
+                if cmd[:2] == ["diskutil", "image"]:
+                    mnt = Path(cmd[cmd.index("--mountPoint") + 1])
+                    stage_app_dir = mnt.parent / "app-snapshot.noindex" / "RelStub.app"
+                    orig_snap_run(["ditto", str(stage_app_dir), str(mnt / "RelStub.app")], check=True)
+                    (mnt / "Applications").symlink_to("/Applications")
+                    (mnt / ".DS_Store").write_bytes(b"ds")
+                    (mnt / "Help 安装帮助.html").write_text((mnt.parent / "Help 安装帮助.html").read_text(encoding="utf-8"), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0)
+                if cmd[:2] == ["diskutil", "eject"]:
+                    # Simulate a concurrent build overwriting build/app.noindex/RelStub.app BEFORE ZIP creation!
+                    (snap_app / "Contents" / "Resources" / "build-id.txt").write_text("version-B", encoding="utf-8")
+                    orig_snap_run(["codesign", "--force", "--sign", "-", str(snap_app)], check=True)
+                    return subprocess.CompletedProcess(cmd, 0)
+                if cmd[:2] == ["hdiutil", "verify"]:
+                    return subprocess.CompletedProcess(cmd, 0)
+                return orig_snap_run(cmd, **{k: v for k, v in kw.items()})
+
+            with mock.patch("macos_app_kit.dmg_packager._ensure_dmgbuild_venv", return_value=Path("/fake/dmgbuild")), \
+                 mock.patch("macos_app_kit.dmg_packager.subprocess.run", side_effect=mutate_app_after_dmg_verify):
+                _, snap_zip = package_dmg_and_zip(cfg, repo, templates_dir=RELEASE_TEMPLATES, build_dir=snap_build)
+            with zipfile.ZipFile(snap_zip) as zf:
+                self.assertEqual(zf.read("RelStub.app/Contents/Resources/build-id.txt"), b"version-A")
+
+            # 7. prepare_release binds ONE staged ZIP copy across verify-update, SHA256SUMS, and atomic promotion
+            subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app_dir), str(old_zip)], check=True)
+            verified_zip_bytes = old_zip.read_bytes()
+            verified_zip_sha = hashlib.sha256(verified_zip_bytes).hexdigest()
+            old_dmg.write_bytes(b"dmg-payload-for-binding")
+            (out_build / "appcast.xml").write_text("<rss/>", encoding="utf-8")
+
+            orig_rp_run = subprocess.run
+
+            def tamper_outer_zip_after_swift(cmd, *a, **kw):
+                if cmd and cmd[0] == "swift":
+                    # Simulate external tampering of out_build/RelStub-1.0.0.zip right after verify-update.swift!
+                    old_zip.write_bytes(b"TAMPERED-ZIP-CONTENT")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return orig_rp_run(cmd, *a, **kw)
+
+            with mock.patch("macos_app_kit.release_prep.check_dmg_distribution", return_value=None), \
+                 mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=tamper_outer_zip_after_swift):
+                prepare_release(
+                    cfg,
+                    repo,
+                    tag="v1.0.0",
+                    templates_dir=RELEASE_TEMPLATES,
+                    verify_swift_path=VERIFY_SWIFT,
+                    build_dir=out_build,
+                    skip_github_checks=True,
+                )
+            sums_text = (out_build / "SHA256SUMS.txt").read_text(encoding="utf-8")
+            self.assertIn(f"{verified_zip_sha}  RelStub-1.0.0.zip", sums_text)
+            self.assertEqual(old_zip.read_bytes(), verified_zip_bytes)
+
+            # 8. Upgraded free Community guide & release notes: offline verifier async race, mode switch, quoting, includeOfflineGuide
+            guide_html = root / "Help.html"
+            _write_offline_install_guide(guide_html, "Rel Stub", "custom-owner/relstub", notarized=False)
+            guide_text = guide_html.read_text(encoding="utf-8")
+            self.assertIn("crypto.subtle.digest", guide_text)
+            self.assertIn("x-apple.systempreferences:com.apple.preference.security?General", guide_text)
+            self.assertIn('shasum -a 256 &quot;$HOME/Downloads/Rel Stub.dmg&quot;', guide_text)
+            self.assertIn("https://github.com/custom-owner/relstub/releases", guide_text)
+            self.assertIn("Apple Developer Program", guide_text)
+            self.assertNotIn("xattr", guide_text)
+
+            # Notarized mode omits self-signed Community warning
+            dev_guide = root / "HelpDev.html"
+            _write_offline_install_guide(dev_guide, "Rel Stub", "custom-owner/relstub", notarized=True)
+            self.assertNotIn("免费社区版", dev_guide.read_text(encoding="utf-8"))
+
+            # Execute embedded JS in Node to verify out-of-order async completion + read failure + language switch
+            import re as _re
+
+            js_body = _re.search(r"<script>(.*?)</script>", guide_text, _re.S).group(1)
+            node_test = root / "test_guide.mjs"
+            node_test.write_text(
+                f"""import crypto from "node:crypto";
+let activeLang = "zh";
+const elems = {{
+  expected: {{ value: "", addEventListener() {{}} }},
+  verdict: {{ className: "", textContent: "", innerHTML: "" }},
+  dropzone: {{ classList: {{ add(){{}}, remove(){{}} }}, addEventListener() {{}} }},
+  picker: {{ addEventListener() {{}} }},
+  "btn-zh": {{ classList: {{ toggle(){{}} }} }},
+  "btn-en": {{ classList: {{ toggle(){{}} }} }},
+}};
+Object.defineProperty(globalThis, "navigator", {{ value: {{ language: "zh-CN" }}, configurable: true }});
+globalThis.document = {{
+  documentElement: {{
+    setAttribute(k, v) {{ activeLang = v; }},
+    getAttribute() {{ return activeLang; }},
+  }},
+  getElementById(id) {{ return elems[id]; }},
+}};
+if (!globalThis.crypto) globalThis.crypto = crypto.webcrypto;
+{js_body}
+
+// 1. Out-of-order async race: file1 (valid) finishes AFTER file2 (bad) -> must keep bad verdict!
+const goodBuf = new TextEncoder().encode("good-dmg").buffer;
+const badBuf = new TextEncoder().encode("bad-dmg").buffer;
+const goodHex = crypto.createHash("sha256").update("good-dmg").digest("hex");
+elems.expected.value = goodHex;
+let resolveSlow;
+const slowGood = {{ name: "App.dmg", arrayBuffer: () => new Promise(r => {{ resolveSlow = () => r(goodBuf); }}) }};
+const fastBad = {{ name: "App.dmg", arrayBuffer: async () => badBuf }};
+const p1 = hashFile(slowGood);
+const p2 = hashFile(fastBad);
+await p2;
+resolveSlow();
+await p1;
+if (elems.verdict.className !== "verdict bad") throw new Error("async race overwrote bad with " + elems.verdict.className);
+
+// 2. Read failure after a previous success, followed by language switch -> must STAY error (never resurrect old success!)
+await hashFile({{ name: "App.dmg", arrayBuffer: async () => goodBuf }});
+if (elems.verdict.className !== "verdict ok") throw new Error("expected ok before error test");
+await hashFile({{ name: "App.dmg", arrayBuffer: async () => {{ throw new Error("read denied"); }} }});
+if (elems.verdict.className !== "verdict bad") throw new Error("expected error class");
+setLang("en");
+if (elems.verdict.className !== "verdict bad" || !elems.verdict.textContent.includes("could not read")) {{
+  throw new Error("language switch resurrected old state: " + elems.verdict.className + " / " + elems.verdict.textContent);
+}}
+console.log("GUIDE_JS_RACE_AND_ERROR_OK");
+""",
+                encoding="utf-8",
+            )
+            node_res = subprocess.run(["node", str(node_test)], capture_output=True, text=True, check=False)
+            self.assertEqual(node_res.returncode, 0, msg=node_res.stderr + node_res.stdout)
+            self.assertIn("GUIDE_JS_RACE_AND_ERROR_OK", node_res.stdout)
+
+            notes_text = (out_build / "release-notes.md").read_text(encoding="utf-8")
+            self.assertIn(hashlib.sha256(b"dmg-payload-for-binding").hexdigest(), notes_text)
+            self.assertIn("Help 安装帮助.html", notes_text)
+            # When includeOfflineGuide is false, release notes must NOT reference guideName
+            no_guide_cfg = {**cfg, "packaging": {**cfg["packaging"], "dmg": {**cfg["packaging"]["dmg"], "includeOfflineGuide": False}}}
+            no_guide_notes = render_release_notes(no_guide_cfg, "example-owner/relstub", "v1.0.0", 12345, False)
+            self.assertNotIn("Help 安装帮助.html", no_guide_notes)
+
+            # 9. Custom HTTPS feedUrlTemplate is used consistently in Homebrew Cask livecheck
+            custom_cfg = validate_config({
+                "version": 1,
+                "app": {
+                    "name": "RelStub",
+                    "bundleId": "io.example.relstub",
+                    "minMacOS": "15.0",
+                    "archs": [os.uname().machine],
+                    "repository": "example-owner/relstub",
+                },
+                "build": {"adapter": "custom", "command": ["true"], "mainExecutable": {"name": "RelStub"}},
+                "signing": {"defaultIdentity": "-"},
+                "updates": {"enabled": True, "feedUrlTemplate": "https://updates.example.com/{repository}/feed.xml"},
+            })
+            cask_rb = render_homebrew_cask(custom_cfg, repo, dmg_path=old_dmg, templates_dir=RELEASE_TEMPLATES, notarized=False)
+            self.assertIn('url "https://updates.example.com/example-owner/relstub/feed.xml"', cask_rb)
+
+    def test_verify_update_swift_curve25519(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            zip_path = tdir / "SampleApp-1.2.3.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("SampleApp.app/Contents/Info.plist", b"hello")
+            zip_bytes = zip_path.read_bytes()
+
+            custom_feed_url = "https://updates.example.com/example-owner/sample/appcast.xml"
+            feed_path = tdir / "appcast.xml"
+            unsigned_feed_path = tdir / "unsigned.xml"
+
+            # Generate Curve25519 keypair, sign ZIP, and embed Sparkle signed-feed trailer in XML
+            sign_swift = tdir / "gen_sig.swift"
+            sign_swift.write_text(
+                f"""import CryptoKit
+import Foundation
+let priv = Curve25519.Signing.PrivateKey()
+let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+let zipData = try Data(contentsOf: URL(fileURLWithPath: "{zip_path}"))
+let zipSigB64 = try priv.signature(for: zipData).base64EncodedString()
+let xmlBody = \"\"\"
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <item>
+      <sparkle:version>42</sparkle:version>
+      <sparkle:shortVersionString>1.2.3</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/example-owner/sample/releases/download/v1.2.3/SampleApp-1.2.3.zip"
+                 length="\\(zipData.count)"
+                 sparkle:edSignature="\\(zipSigB64)"
+                 type="application/octet-stream"/>
+    </item>
+  </channel>
+</rss>
+\"\"\"
+let bodyData = Data(xmlBody.utf8)
+try bodyData.write(to: URL(fileURLWithPath: "{unsigned_feed_path}"))
+let feedSigB64 = try priv.signature(for: bodyData).base64EncodedString()
+let signedXml = xmlBody + "<!-- sparkle-signatures:\\nedSignature: \\(feedSigB64)\\nlength: \\(bodyData.count)\\n-->\\n"
+try Data(signedXml.utf8).write(to: URL(fileURLWithPath: "{feed_path}"))
+print(pubB64)
+""",
+                encoding="utf-8",
+            )
+            pub_b64 = subprocess.check_output(["swift", str(sign_swift)], text=True).strip()
+
+            info_path = tdir / "Info.plist"
+            info_path.write_bytes(
+                plistlib.dumps({
+                    "CFBundleVersion": "42",
+                    "CFBundleShortVersionString": "1.2.3",
+                    "LSMinimumSystemVersion": "15.0",
+                    "SUPublicEDKey": pub_b64,
+                    "SURequireSignedFeed": True,
+                    "SUVerifyUpdateBeforeExtraction": True,
+                    "SUFeedURL": custom_feed_url,
+                })
+            )
+
+            # 1. Signed feed + signed ZIP + custom feedUrlTemplate -> PASS
+            ok = subprocess.run(
+                ["swift", str(VERIFY_SWIFT), "SampleApp", str(info_path), str(feed_path), str(zip_path), "example-owner/sample", custom_feed_url],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr + ok.stdout)
+
+            # 2. Unsigned XML feed (even with valid ZIP signature) -> MUST REJECT
+            unsigned = subprocess.run(
+                ["swift", str(VERIFY_SWIFT), "SampleApp", str(info_path), str(unsigned_feed_path), str(zip_path), "example-owner/sample", custom_feed_url],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(unsigned.returncode, 0)
+
+            # 3. Tamper 1 character in signed XML body -> MUST REJECT
+            tampered_feed = tdir / "tampered.xml"
+            tampered_feed.write_text(feed_path.read_text(encoding="utf-8").replace("<channel>", "<channel >", 1), encoding="utf-8")
+            bad_xml = subprocess.run(
+                ["swift", str(VERIFY_SWIFT), "SampleApp", str(info_path), str(tampered_feed), str(zip_path), "example-owner/sample", custom_feed_url],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_xml.returncode, 0)
+
+            # 4. Tamper 1 byte in ZIP -> MUST REJECT
+            zip_path.write_bytes(zip_bytes + b"\x00")
+            bad = subprocess.run(
+                ["swift", str(VERIFY_SWIFT), "SampleApp", str(info_path), str(feed_path), str(zip_path), "example-owner/sample", custom_feed_url],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+
+            # 5. App name with space -> Sparkle percent-encodes URL as Sample%20Editor-1.2.3.zip -> MUST PASS
+            spaced_zip = tdir / "Sample Editor-1.2.3.zip"
+            with zipfile.ZipFile(spaced_zip, "w") as zf:
+                zf.writestr("Sample Editor.app/Contents/Info.plist", b"hello")
+            spaced_feed = tdir / "spaced_appcast.xml"
+            spaced_swift = tdir / "gen_spaced.swift"
+            spaced_swift.write_text(
+                f"""import CryptoKit
+import Foundation
+let priv = Curve25519.Signing.PrivateKey()
+let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+let zipData = try Data(contentsOf: URL(fileURLWithPath: "{spaced_zip}"))
+let zipSigB64 = try priv.signature(for: zipData).base64EncodedString()
+let xmlBody = \"\"\"
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel><item>
+    <sparkle:version>42</sparkle:version>
+    <sparkle:shortVersionString>1.2.3</sparkle:shortVersionString>
+    <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+    <enclosure url="https://github.com/example-owner/sample/releases/download/v1.2.3/Sample%20Editor-1.2.3.zip"
+               length="\\(zipData.count)" sparkle:edSignature="\\(zipSigB64)" type="application/octet-stream"/>
+  </item></channel>
+</rss>
+\"\"\"
+let bodyData = Data(xmlBody.utf8)
+let feedSigB64 = try priv.signature(for: bodyData).base64EncodedString()
+let signedXml = xmlBody + "<!-- sparkle-signatures:\\nedSignature: \\(feedSigB64)\\nlength: \\(bodyData.count)\\n-->\\n"
+try Data(signedXml.utf8).write(to: URL(fileURLWithPath: "{spaced_feed}"))
+print(pubB64)
+""",
+                encoding="utf-8",
+            )
+            spaced_pub = subprocess.check_output(["swift", str(spaced_swift)], text=True).strip()
+            spaced_info = tdir / "SpacedInfo.plist"
+            spaced_info.write_bytes(
+                plistlib.dumps({
+                    "CFBundleVersion": "42",
+                    "CFBundleShortVersionString": "1.2.3",
+                    "LSMinimumSystemVersion": "15.0",
+                    "SUPublicEDKey": spaced_pub,
+                    "SURequireSignedFeed": True,
+                    "SUVerifyUpdateBeforeExtraction": True,
+                    "SUFeedURL": custom_feed_url,
+                })
+            )
+            ok_sp = subprocess.run(
+                ["swift", str(VERIFY_SWIFT), "Sample Editor", str(spaced_info), str(spaced_feed), str(spaced_zip), "example-owner/sample", custom_feed_url],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok_sp.returncode, 0, msg=ok_sp.stderr + ok_sp.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

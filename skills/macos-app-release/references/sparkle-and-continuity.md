@@ -1,0 +1,23 @@
+# Sparkle EdDSA & Update Channel Continuity (`F-14`)
+
+When `updates.enabled` is `true`, broken keys or non-monotonic build numbers strand installed users on an un-updatable release.
+
+## 1. Key Handling & Signing Rules
+
+- Generate Ed25519 keys **once** per channel (`generate_keys --account <account>`) and keep an offline backup. Never regenerate keys for an existing channel.
+- Never pass `SPARKLE_ED_PRIVATE_KEY` as a CLI argument (which leaks into `ps`); pass `--account <name>` for Keychain signing or pipe the key via `stdin` (`--ed-key-file -`).
+- Verify `Info.plist` embeds `SUPublicEDKey`, `SURequireSignedFeed = true`, `SUVerifyUpdateBeforeExtraction = true`, and `SUFeedURL = https://github.com/<owner>/<repo>/releases/latest/download/appcast.xml`.
+
+## 2. Independent Verification (`verify-update.swift`)
+
+Before promoting `appcast.xml`, `make-appcast` compares the sealed `Info.plist`, main executable, and `CodeResources` inside the versioned `.zip` against `build/app.noindex/<App>.app`, then runs `verify-update.swift` (`CryptoKit.Curve25519`) to verify:
+- ZIP filename, byte length, download URL, `CFBundleVersion`, `CFBundleShortVersionString`, and `LSMinimumSystemVersion` match `Info.plist`.
+- The EdDSA signature on the archive validates against `Info.plist`'s embedded `SUPublicEDKey`.
+
+## 3. Channel Continuity (`prepare-release`)
+
+Against the latest non-draft GitHub Release (`gh release view`):
+- New tag `vX.Y.Z` must be strictly greater than previous tag.
+- New integer `CFBundleVersion` must be strictly greater than previous `CFBundleVersion`.
+- `CFBundleIdentifier`, `SUFeedURL`, `SUPublicEDKey` (when updates enabled), and `Designated Requirement` must match (unless `--allow-cert-migration` is explicitly supplied during a planned transition).
+- Atomic promotion (`ExitStack` hardlinks) prevents partial release output promotion on failure.

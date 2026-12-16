@@ -1,0 +1,5 @@
+interface:
+  display_name: "macOS App Dev"
+  short_description: "Xcode-less macOS app build, signing, preview snapshots, and TCC-preserving install"
+policy:
+  allow_implicit_invocation: true

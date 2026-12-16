@@ -1,0 +1,670 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Adonis0123/macos-app-kit/main/schemas/macos-app.v1.schema.json",
+  "title": "macos-app-kit project configuration (.agents/macos-app.json)",
+  "description": "Declarative project manifest read by macos-app-dev and macos-app-release.",
+  "type": "object",
+  "required": [
+    "version",
+    "app",
+    "build",
+    "signing"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Schema hint URL."
+    },
+    "version": {
+      "const": 1,
+      "description": "Configuration schema version."
+    },
+    "app": {
+      "$ref": "#/$defs/app"
+    },
+    "build": {
+      "$ref": "#/$defs/build"
+    },
+    "signing": {
+      "$ref": "#/$defs/signing"
+    },
+    "permissions": {
+      "type": "array",
+      "default": [],
+      "description": "TCC permissions checked after local install-dev.",
+      "items": {
+        "$ref": "#/$defs/permission"
+      }
+    },
+    "preview": {
+      "$ref": "#/$defs/preview"
+    },
+    "updates": {
+      "$ref": "#/$defs/updates"
+    },
+    "packaging": {
+      "$ref": "#/$defs/packaging"
+    }
+  },
+  "$defs": {
+    "singleSegmentName": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!(?:\\.|\\.\\.)$)[A-Za-z0-9][A-Za-z0-9._ -]*$"
+    },
+    "executableFileName": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!(?:\\.|\\.\\.)$)[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?:\\.|(?!\\.{1,2}(?:/|$))[^/\\\\\\x00]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\\\x00]+)*)$"
+    },
+    "nonDotRelativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.{1,2}(?:/|$))[^/\\\\\\x00]+(?:/(?!\\.{1,2}(?:/|$))[^/\\\\\\x00]+)*$"
+    },
+    "pos2D": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "app": {
+      "type": "object",
+      "required": [
+        "name",
+        "bundleId",
+        "minMacOS",
+        "repository"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/singleSegmentName",
+          "description": "Application bundle name without .app suffix."
+        },
+        "bundleId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$",
+          "description": "CFBundleIdentifier."
+        },
+        "minMacOS": {
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+){0,2}$",
+          "description": "Minimum macOS version (also matches LSMinimumSystemVersion)."
+        },
+        "archs": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "arm64",
+              "x86_64"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "default": [
+            "arm64",
+            "x86_64"
+          ]
+        },
+        "infoPlist": {
+          "$ref": "#/$defs/nonDotRelativePath",
+          "default": "Resources/Info.plist"
+        },
+        "resourcesDir": {
+          "$ref": "#/$defs/nonDotRelativePath",
+          "default": "Resources"
+        },
+        "icon": {
+          "$ref": "#/$defs/nonDotRelativePath",
+          "default": "Resources/AppIcon.icns"
+        },
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9-]+/[A-Za-z0-9_][A-Za-z0-9._-]*$",
+          "description": "Default GitHub owner/repository."
+        }
+      }
+    },
+    "mainExecutable": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/executableFileName"
+        },
+        "source": {
+          "$ref": "#/$defs/nonDotRelativePath",
+          "description": "Relative path from repo root to compiled binary (optional for swiftpm/cargo auto-discovery)."
+        },
+        "bundleSubdir": {
+          "const": "MacOS",
+          "default": "MacOS",
+          "description": "Main CFBundleExecutable must reside in Contents/MacOS."
+        },
+        "entitlements": {
+          "$ref": "#/$defs/nonDotRelativePath"
+        },
+        "communityDisableLibraryValidation": {
+          "type": "boolean"
+        },
+        "rpaths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!.*\\x00)(?!/+(?:\\./)*Library/+(?:\\./)*Developer(?:/|$))(?!/+(?:\\./)*Applications/+(?:\\./)*Xcode(?:/|$)).+$"
+          }
+        }
+      }
+    },
+    "extraExecutable": {
+      "type": "object",
+      "required": [
+        "name",
+        "source"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/executableFileName"
+        },
+        "source": {
+          "$ref": "#/$defs/nonDotRelativePath"
+        },
+        "bundleSubdir": {
+          "enum": [
+            "MacOS",
+            "Helpers"
+          ],
+          "default": "Helpers"
+        },
+        "lifecycle": {
+          "enum": [
+            "resident",
+            "onDemand"
+          ],
+          "default": "onDemand"
+        },
+        "entitlements": {
+          "$ref": "#/$defs/nonDotRelativePath"
+        },
+        "communityDisableLibraryValidation": {
+          "type": "boolean"
+        },
+        "rpaths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!.*\\x00)(?!/+(?:\\./)*Library/+(?:\\./)*Developer(?:/|$))(?!/+(?:\\./)*Applications/+(?:\\./)*Xcode(?:/|$)).+$"
+          }
+        }
+      }
+    },
+    "nestedApp": {
+      "type": "object",
+      "required": [
+        "name",
+        "bundleId",
+        "executable"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/singleSegmentName",
+          "description": "Nested app directory name without .app suffix (placed inside Contents/<bundleSubdir>/<name>.app)."
+        },
+        "bundleId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$"
+        },
+        "bundleSubdir": {
+          "enum": [
+            "Helpers",
+            "MacOS"
+          ],
+          "default": "Helpers"
+        },
+        "executable": {
+          "type": "object",
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/executableFileName"
+            },
+            "source": {
+              "$ref": "#/$defs/nonDotRelativePath"
+            },
+            "entitlements": {
+              "$ref": "#/$defs/nonDotRelativePath"
+            },
+            "communityDisableLibraryValidation": {
+              "type": "boolean"
+            },
+            "rpaths": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?!.*\\x00)(?!/+(?:\\./)*Library/+(?:\\./)*Developer(?:/|$))(?!/+(?:\\./)*Applications/+(?:\\./)*Xcode(?:/|$)).+$"
+              }
+            }
+          }
+        },
+        "infoPlist": {
+          "$ref": "#/$defs/nonDotRelativePath",
+          "description": "Template Info.plist for nested app; if omitted, generated from displayName/lsuiElement."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lsuiElement": {
+          "type": "boolean",
+          "default": false
+        },
+        "resourcesDir": {
+          "$ref": "#/$defs/nonDotRelativePath"
+        },
+        "icon": {
+          "$ref": "#/$defs/nonDotRelativePath"
+        },
+        "lifecycle": {
+          "enum": [
+            "resident",
+            "onDemand"
+          ],
+          "default": "onDemand"
+        },
+        "frameworks": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/nonDotRelativePath"
+          }
+        }
+      }
+    },
+    "cargoOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workspace": {
+          "type": "boolean",
+          "default": false
+        },
+        "package": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "profile": {
+          "type": "string",
+          "default": "release"
+        },
+        "locked": {
+          "type": "boolean",
+          "default": true
+        },
+        "remapPathPrefixes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Inject --remap-path-prefix for repo, $CARGO_HOME, and $HOME to avoid leaking local source paths (F-17)."
+        }
+      }
+    },
+    "licenseCopy": {
+      "type": "object",
+      "required": [
+        "source",
+        "dest"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/nonDotRelativePath"
+        },
+        "dest": {
+          "$ref": "#/$defs/executableFileName"
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "required": [
+        "adapter",
+        "mainExecutable"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "adapter": {
+          "enum": [
+            "swiftpm",
+            "cargo",
+            "custom"
+          ]
+        },
+        "packageDir": {
+          "$ref": "#/$defs/relativePath",
+          "default": "."
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "description": "Argv array (never shell string) for custom build adapter, or override command."
+        },
+        "preBuildCommands": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1
+          },
+          "description": "Optional argv commands executed in packageDir before packaging (e.g. icon generation)."
+        },
+        "cargo": {
+          "$ref": "#/$defs/cargoOptions"
+        },
+        "mainExecutable": {
+          "$ref": "#/$defs/mainExecutable"
+        },
+        "extraExecutables": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/extraExecutable"
+          }
+        },
+        "nestedApps": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/nestedApp"
+          }
+        },
+        "frameworks": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/nonDotRelativePath"
+          },
+          "description": "Framework names or relative paths copied into Contents/Frameworks (never absolute or ..)."
+        },
+        "licenses": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/licenseCopy"
+          }
+        },
+        "buildNumberOffset": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Added to git rev-list --count HEAD to keep CFBundleVersion monotonic."
+        }
+      },
+      "if": {
+        "properties": {
+          "adapter": {
+            "const": "custom"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "command"
+        ]
+      }
+    },
+    "signing": {
+      "type": "object",
+      "required": [
+        "defaultIdentity"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "defaultIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Default certificate CN for local dev & community builds."
+        },
+        "envPrefix": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_]*$",
+          "description": "Optional repo-specific env var prefix (checked after MACOS_APP_*)."
+        },
+        "communityDisableLibraryValidation": {
+          "type": "boolean",
+          "default": true,
+          "description": "Default policy when TeamIdentifier=not set and a binary links bundled non-Apple @rpath libraries."
+        },
+        "entitlements": {
+          "$ref": "#/$defs/nonDotRelativePath",
+          "description": "Optional default entitlements plist applied to executables."
+        },
+        "rejectLeakedPaths": {
+          "type": "boolean",
+          "default": true,
+          "description": "Scan every bundled executable and dylib for repo root and home/cargo paths before signing (F-17)."
+        }
+      }
+    },
+    "permission": {
+      "type": "object",
+      "required": [
+        "name",
+        "tccService"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tccService": {
+          "type": "string",
+          "pattern": "^kTCCService[A-Za-z0-9]+$"
+        },
+        "optional": {
+          "type": "boolean",
+          "default": false
+        },
+        "appliesTo": {
+          "type": "string",
+          "default": "main",
+          "description": "Component owning the TCC check ('main' or nestedApp name)."
+        },
+        "featureCondition": {
+          "type": "string",
+          "description": "Human explanation of when this grant is required."
+        }
+      }
+    },
+    "preview": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "bundleIdSuffix": {
+          "type": "string",
+          "pattern": "^\\.[A-Za-z0-9-]+$",
+          "default": ".preview"
+        },
+        "stubEnv": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "sceneEnvVar": {
+          "type": "string",
+          "default": "MACOS_APP_DEBUG_SCENE"
+        },
+        "darkEnvVar": {
+          "type": "string",
+          "default": "MACOS_APP_DEBUG_DARK"
+        },
+        "outputEnvVar": {
+          "type": "string",
+          "default": "MACOS_APP_PREVIEW_OUTPUT"
+        },
+        "leaseEnvVar": {
+          "type": "string",
+          "default": "MACOS_APP_PREVIEW_LEASE"
+        },
+        "scenes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]+$"
+          }
+        }
+      }
+    },
+    "updates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "account": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Sparkle keychain account name for local community feed signing."
+        },
+        "sparkleBinDir": {
+          "$ref": "#/$defs/nonDotRelativePath",
+          "default": ".build/artifacts/sparkle/Sparkle/bin"
+        },
+        "feedUrlTemplate": {
+          "type": "string",
+          "pattern": "^https://",
+          "default": "https://github.com/{repository}/releases/latest/download/appcast.xml"
+        }
+      }
+    },
+    "packaging": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dmg": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "windowWidth": {
+              "type": "integer",
+              "minimum": 320,
+              "default": 640
+            },
+            "windowHeight": {
+              "type": "integer",
+              "minimum": 240,
+              "default": 480
+            },
+            "appIconPos": {
+              "$ref": "#/$defs/pos2D",
+              "default": [160, 146]
+            },
+            "appsLinkPos": {
+              "$ref": "#/$defs/pos2D",
+              "default": [480, 146]
+            },
+            "guidePos": {
+              "$ref": "#/$defs/pos2D",
+              "default": [110, 368]
+            },
+            "artworkCommand": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "description": "Optional argv command executed with staging dir as final arg to generate background.png and guide."
+            },
+            "includeOfflineGuide": {
+              "type": "boolean",
+              "default": true
+            },
+            "guideName": {
+              "type": "string",
+              "pattern": "^(?!(?:\\.|\\.\\.)$)[^/\\\\]+$",
+              "default": "Help 安装帮助.html"
+            }
+          }
+        },
+        "homebrewCask": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": true
+            },
+            "token": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]*$"
+            },
+            "homepage": {
+              "type": "string",
+              "pattern": "^https://"
+            },
+            "desc": {
+              "type": "string",
+              "minLength": 1
+            },
+            "dependsOnMacOS": {
+              "type": "string",
+              "pattern": "^:[a-z0-9_]+$|^[0-9]+(\\.[0-9]+)?$"
+            },
+            "template": {
+              "$ref": "#/$defs/nonDotRelativePath"
+            }
+          }
+        }
+      }
+    }
+  }
+}

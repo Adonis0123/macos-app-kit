@@ -1,0 +1,23 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "macos-app-kit",
+  "owner": {
+    "name": "Adonis0123",
+    "url": "https://github.com/Adonis0123"
+  },
+  "metadata": {
+    "description": "Agent skills and zero-dependency tooling for Xcode-less macOS app development (SwiftPM, Rust, or multi-binary bundles) and dual-track direct distribution (self-signed Community Track or Developer ID notarized, Sparkle EdDSA, Finder-free DMG, Homebrew Cask)."
+  },
+  "plugins": [
+    {
+      "name": "macos-app-kit",
+      "source": "./",
+      "strict": false,
+      "description": "Two skills: macos-app-dev covers Xcode-less CLT building, local code-signing certificate creation, TCC-preserving transactional install-dev, and isolated .preview snapshot regression; macos-app-release covers inside-out signing, Finder-free DMG packaging, clean-Mac policy attestation, Sparkle EdDSA continuity checks, Apple notarization, and Homebrew Cask rendering.",
+      "homepage": "https://github.com/Adonis0123/macos-app-kit",
+      "license": "MIT",
+      "category": "development",
+      "skills": ["./skills/macos-app-dev", "./skills/macos-app-release"]
+    }
+  ]
+}

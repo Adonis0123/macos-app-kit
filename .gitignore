@@ -1,0 +1,22 @@
+.DS_Store
+.archify/
+.review-handoff/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+build/
+
+# Signing and local configuration
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.p12.base64
+*.key
+*.keychain-db
+*.mobileprovision
+p12-password.txt
+sparkle-private-key*.txt
+secrets.json

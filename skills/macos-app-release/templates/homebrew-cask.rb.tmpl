@@ -1,0 +1,22 @@
+cask "__TOKEN__" do
+  version "__VERSION__"
+  sha256 "__SHA256__"
+
+  url "https://github.com/__REPOSITORY__/releases/download/v#{version}/__APP_NAME__.dmg"
+  name "__APP_NAME__"
+  desc "__DESC__"
+  homepage "__HOMEPAGE__"
+
+__LIVECHECK_BLOCK__  depends_on macos: __DEPENDS_ON_MACOS__
+
+  app "__APP_NAME__.app"
+
+  uninstall quit: "__BUNDLE_ID__"
+
+  zap trash: [
+    "~/Library/Caches/__BUNDLE_ID__",
+    "~/Library/HTTPStorages/__BUNDLE_ID__",
+    "~/Library/Preferences/__BUNDLE_ID__.plist",
+  ]
+
+__CAVEATS_BLOCK__end

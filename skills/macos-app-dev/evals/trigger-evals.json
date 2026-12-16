@@ -1,0 +1,22 @@
+[
+  {
+    "prompt": "Build and locally install this SwiftPM macOS menu bar app without Xcode, preserving its Accessibility permission.",
+    "should_trigger": true
+  },
+  {
+    "prompt": "给这个 Rust + 独立面板的 Mac 应用打包签名，检查有没有泄露本机路径，然后热替换到测试目录。",
+    "should_trigger": true
+  },
+  {
+    "prompt": "Capture dark and light preview screenshots of the onboarding scene compared to HEAD.",
+    "should_trigger": true
+  },
+  {
+    "prompt": "Publish this Node CLI package to npm with Trusted Publishing.",
+    "should_trigger": false
+  },
+  {
+    "prompt": "Review the React CSS spacing on our Next.js landing page.",
+    "should_trigger": false
+  }
+]

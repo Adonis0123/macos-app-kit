@@ -1,0 +1,22 @@
+[
+  {
+    "prompt": "Package a signed DMG and Sparkle appcast for v0.2.0 and check continuity against the latest GitHub release.",
+    "should_trigger": true
+  },
+  {
+    "prompt": "Development Mac hit Internal Xprotect Error; collect distribution evidence on a clean Mac and validate the community DMG.",
+    "should_trigger": true
+  },
+  {
+    "prompt": "Prepare a notarized Developer ID release workflow and render the Homebrew cask.",
+    "should_trigger": true
+  },
+  {
+    "prompt": "Create a local self-signed certificate and run swift build for debug preview.",
+    "should_trigger": false
+  },
+  {
+    "prompt": "Create a git worktree for a feature branch.",
+    "should_trigger": false
+  }
+]
