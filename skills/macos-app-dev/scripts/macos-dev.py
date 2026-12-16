@@ -17,11 +17,12 @@ from macos_app_kit.bundle import BundleError, app_output_path, build_bundle
 from macos_app_kit.config import ConfigError, infer_config, load_config, resolve_env
 from macos_app_kit.install_dev import InstallError, PermissionNeededError, install_dev
 from macos_app_kit.macho_signing import SigningError, verify_identity_available
-from macos_app_kit.preview import PreviewError, capture_scene_matrix, render_snapshot, watch_live_preview
+from macos_app_kit.preview import PreviewError, audit_app_boundaries, capture_scene_matrix, render_snapshot, watch_live_preview
 
 
-def _cmd_diagnose(repo: Path, config_path: Path | None) -> int:
+def _cmd_diagnose(repo: Path, config_path: Path | None, strict: bool = False) -> int:
     result: dict[str, object] = {"repo": str(repo)}
+    ok = True
     try:
         cfg, loaded_path = load_config(repo, config_path)
         result["configStatus"] = "valid"
@@ -37,12 +38,17 @@ def _cmd_diagnose(repo: Path, config_path: Path | None) -> int:
         except SigningError as exc:
             result["identityAvailable"] = False
             result["identityError"] = str(exc)
+        boundary = audit_app_boundaries(cfg, repo)
+        result["boundaryAudit"] = boundary
+        if not boundary["ok"]:
+            ok = False
     except ConfigError as exc:
+        ok = False
         result["configStatus"] = "missing_or_invalid"
         result["error"] = str(exc)
         result["suggestedConfig"] = infer_config(repo)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if (not strict or ok) else 1
 
 
 def _cmd_init_config(repo: Path, write: bool) -> int:
@@ -65,7 +71,8 @@ def main() -> int:
     parser.add_argument("--config", help="Optional explicit path to macos-app.json")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("diagnose", help="Inspect repository config and local signing identity")
+    p_diag = sub.add_parser("diagnose", help="Inspect repository config, signing identity, and F-20/F-21 boundaries")
+    p_diag.add_argument("--strict", action="store_true", help="Exit 1 if config is invalid or boundary audit fails")
 
     p_init = sub.add_parser("init-config", help="Infer a draft .agents/macos-app.json")
     p_init.add_argument("--write", action="store_true", help="Write draft to .agents/macos-app.json")
@@ -104,7 +111,7 @@ def main() -> int:
 
     try:
         if args.command == "diagnose":
-            return _cmd_diagnose(repo, cfg_path)
+            return _cmd_diagnose(repo, cfg_path, strict=args.strict)
         if args.command == "init-config":
             return _cmd_init_config(repo, args.write)
 

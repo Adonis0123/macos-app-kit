@@ -8,8 +8,10 @@
 - **正式版独占菜单栏 + 关窗即退（`F-20`）**：
   - 预览进程定位为临时 UI 画布，不创建第二个 `NSStatusItem`（菜单栏图标），详见 `templates/RuntimeGuards.swift` 与 `templates/runtime_guards.rs` 中的 `PreviewSessionGuard`。
   - 用户关闭最后一个预览窗/浮窗时，预览进程立即退出，并在租约仍有效时写入 `<lease>.closed`，让后台监听脚本同步退出，不留常驻残留。
-- **项目级单实例槽位（`F-20`）**：
-  - `watch_live_preview` 通过 `build/.preview-cache.noindex/live/live.lock` 与 `live.slot.json` 抢占唯一槽位，新开预览前先撤销旧租约并按精确 PID 停掉旧监听与旧预览进程，同项目最多只保留 1 个预览实例。
+- **跨 worktree 全局单实例（`F-20`）与正式版单实例守卫（`F-21`）**：
+  - `watch_live_preview` 按 `previewBundleId` 抢占机器级唯一槽位（`~/Library/Caches/macos-app-preview/<previewBundleId>/live.slot.json` + `live.lock`，可通过 `MACOS_APP_PREVIEW_SLOT_DIR` 覆盖），即使在多个并行 worktree 中启动预览，也会撤销旧租约并按精确 PID 停掉旧监听与旧预览进程。
+  - 正式版菜单栏应用同时集成 `SingleInstanceGuard`（`F-21`），避免 `open -n` 或误开 `build/app.noindex/<App>.app` 产生第二个菜单栏图标。
+  - 交付前运行 `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> diagnose --strict`，自动校验源码守卫与当前运行进程数。
 - `--snapshot /abs/prefix`：构建缓存中的 `.preview` 包并经 `open -n -g -W` 启动，后台无焦点截出一张 PNG 后自动退出。
 
 ## 2. `--before <git-ref>` 亮暗对照

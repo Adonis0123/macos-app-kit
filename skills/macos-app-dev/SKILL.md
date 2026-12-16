@@ -23,16 +23,17 @@ Run scripts directly using this skill's directory (`<skill-dir>/scripts/...`). N
 1. **Human handoff for keychain & system grants**: Never import `.p12` certificates into the user's login keychain, create/modify Keychain passwords, or grant TCC permissions yourself. Generate scripts/files and pass a one-line Terminal command via `sh <skill-dir>/scripts/handoff.sh`, or pass exit-status-2 `ACTION NEEDED:` lines to the user (`F-03`).
 2. **Never run `install-dev` against `/Applications` during automated tests**: In tests or prototypes, pass `--install-dir <temp-dir> --build-dir <temp-dir> --no-launch`.
 3. **Never change signing certificate silently**: Switching certificates invalidates `Designated Requirement` (`csreq`) in `TCC.db` (`F-03`). Only pass `--new-cert` after explicit user confirmation.
-4. **CLT & Runtime Invariants (`F-01`, `F-04`, `F-10`)**:
+4. **CLT & Runtime Invariants (`F-01`, `F-04`, `F-10`, `F-20`, `F-21`)**:
    - Without Xcode, use `SwiftUICore.State` (`ViewState`) and source-compiled `Testing` (no `@State` / `@Test` macro plugins or `XCTest`).
    - Store app secrets in owner-only `0700`/`0600` files (`templates/RuntimeGuards.swift` / `templates/runtime_guards.rs`), never Keychain without a Team ID (`F-04`).
    - Guard app startup against `AppTranslocation` and read-only DMG mounts before requesting TCC or checking updates (`F-10`).
+   - Menu-bar apps (`LSUIElement`) must enforce `PreviewSessionGuard` (`F-20`: zero menu-bar icon in `.preview`, close-to-exit via `<lease>.closed`, cross-worktree single-instance slot) and `SingleInstanceGuard` (`F-21`: production app refuses duplicate launches). Verify with `diagnose --strict` before finishing.
 
 ## Workflow
 
 | Step | Command | Purpose |
 | --- | --- | --- |
-| 1. Diagnose | `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> diagnose` | Check `.agents/macos-app.json` and keychain identity (`F-02`: omits `-v`) |
+| 1. Diagnose | `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> diagnose --strict` | Check `.agents/macos-app.json`, signing identity (`F-02`: omits `-v`), and `F-20`/`F-21` single-instance/menu-bar boundaries |
 | 2. Infer config (first run) | `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> init-config` | Show inferred `.agents/macos-app.json`; write only after user confirms |
 | 3. Init local cert (once) | `bash <skill-dir>/scripts/create-signing-cert.sh --name "<CN>" --slug "<slug>"` | Create RSA 2048 `.p12` outside git; hand off keychain import via `handoff.sh` |
 | 4. Build & sign `.app` | `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> bundle` | Compile, scrub RPATHs/paths (`F-09`, `F-17`), inside-out sign (`F-05`, `F-06`) |

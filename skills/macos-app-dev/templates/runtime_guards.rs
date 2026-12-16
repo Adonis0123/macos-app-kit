@@ -81,3 +81,16 @@ pub fn mark_preview_closed_by_user(lease_env_key: &str) {
         }
     }
 }
+
+/// Production single-instance decision helper (F-21): refuse duplicate production launches when another live PID owns the bundle.
+pub fn should_refuse_duplicate_instance(
+    current_pid: u32,
+    other_pids: &[u32],
+    is_preview: bool,
+    needs_installation: bool,
+) -> bool {
+    if is_preview || needs_installation {
+        return false;
+    }
+    other_pids.iter().any(|&pid| pid != current_pid)
+}

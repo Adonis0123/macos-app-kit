@@ -8,8 +8,10 @@ Visual verification runs through an isolated `.preview` app bundle (`<bundleId>.
 - **Menu-bar exclusivity & close-to-exit (`F-20`)**:
   - The installed app owns the macOS menu bar. Preview processes MUST NOT create a duplicate `NSStatusItem` (see `PreviewSessionGuard` in `templates/RuntimeGuards.swift` and `templates/runtime_guards.rs`).
   - Closing the last visible preview window/panel terminates the preview app and writes `<lease>.closed` (when the lease is still active) so the watcher exits cleanly instead of lingering in the background.
-- **Project-scoped single instance (`F-20`)**:
-  - `watch_live_preview` claims `build/.preview-cache.noindex/live/live.slot.json` under `live.lock`, revoking any earlier lease and stopping the prior watcher/preview by exact PID before launching the new preview.
+- **Cross-worktree single instance (`F-20`) & production single instance (`F-21`)**:
+  - `watch_live_preview` claims a machine-wide per-bundle-ID slot (`~/Library/Caches/macos-app-preview/<previewBundleId>/live.slot.json` under `live.lock`, overridable via `MACOS_APP_PREVIEW_SLOT_DIR`), revoking any earlier lease and stopping the prior watcher and preview executable by exact PID even across parallel worktrees.
+  - Production menu-bar apps also include `SingleInstanceGuard` (`F-21`) so `open -n` or opening `build/app.noindex/<App>.app` activates the running installed app instead of creating a second menu-bar icon.
+  - Run `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> diagnose --strict` to mechanically verify both source guards and zero duplicate running instances.
 - `--snapshot <absolute-prefix>`: compiles and stages the cached `.preview` app (`build/.preview-cache.noindex/`), passes the snapshot output path and scene variables, launches via Launch Services without stealing focus (`/usr/bin/open -n -g`), waits for the rendered PNG, and exits.
 
 ## 2. `--before <git-ref>` Light & Dark Matrix

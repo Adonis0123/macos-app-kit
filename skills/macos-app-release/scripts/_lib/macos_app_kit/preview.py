@@ -4,17 +4,22 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import plistlib
+import re
 import shutil
 import signal
 import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from .bundle import build_bundle
 from .config import SCENE_RE
+
+_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class PreviewError(RuntimeError):
@@ -204,13 +209,28 @@ def _pid_command(pid: int) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
-def _exact_exe_pids(exe_path: Path) -> list[int]:
-    target = str(exe_path)
+def default_live_slot_dir(preview_bundle_id: str) -> Path:
+    override = os.environ.get("MACOS_APP_PREVIEW_SLOT_DIR", "").strip()
+    if override:
+        slot_dir = Path(override).expanduser()
+    else:
+        if not _BUNDLE_ID_RE.fullmatch(preview_bundle_id) or ".." in preview_bundle_id:
+            raise PreviewError(f"Invalid preview bundle identifier for slot directory: {preview_bundle_id!r}")
+        slot_dir = Path.home() / "Library" / "Caches" / "macos-app-preview" / preview_bundle_id
+    if slot_dir.is_symlink():
+        raise PreviewError(f"Refusing symlinked live preview slot directory: {slot_dir}")
+    return slot_dir
+
+
+def _exact_exe_pids(exe_paths: Iterable[Path | str]) -> list[int]:
+    targets = {str(p) for p in exe_paths if str(p)}
+    if not targets:
+        return []
     proc = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, check=False)
     pids: list[int] = []
     for line in (proc.stdout or "").splitlines():
         parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[1].strip() == target:
+        if len(parts) == 2 and parts[1].strip() in targets:
             try:
                 pids.append(int(parts[0]))
             except ValueError:
@@ -249,11 +269,14 @@ def _claim_live_slot(
     app_exe: Path,
     watcher_markers: tuple[str, ...] = ("macos-dev.py", "preview.sh"),
 ) -> None:
-    """Enforce at most one active live preview per project by revoking and stopping any prior owner."""
+    """Enforce at most one active live preview per preview bundle ID across worktrees."""
+    if slot_dir.is_symlink():
+        raise PreviewError(f"Refusing symlinked live preview slot directory: {slot_dir}")
     slot_dir.mkdir(parents=True, exist_ok=True)
     lock_path = slot_dir / "live.lock"
     slot_path = slot_dir / "live.slot.json"
     my_pid = os.getpid()
+    expected_suffix = f".app/Contents/MacOS/{app_exe.name}"
     with lock_path.open("a+", encoding="utf-8") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         prev: dict[str, Any] | None = None
@@ -264,7 +287,11 @@ def _claim_live_slot(
                     prev = parsed
             except (OSError, json.JSONDecodeError):
                 prev = None
+        stop_exes: set[str] = {str(app_exe)}
         if prev is not None and prev.get("token") != token:
+            prev_exe = str(prev.get("appExecutable") or "")
+            if os.path.isabs(prev_exe) and prev_exe.endswith(expected_suffix):
+                stop_exes.add(prev_exe)
             old_lease = str(prev.get("leasePath") or "")
             if _is_safe_lease_path(old_lease):
                 for suffix in ("", ".closed"):
@@ -280,9 +307,9 @@ def _claim_live_slot(
                 if any(m in cmd for m in watcher_markers):
                     _stop_pid(old_watcher, my_pid=my_pid, timeout_s=2.0)
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and _exact_exe_pids(app_exe):
+        while time.monotonic() < deadline and _exact_exe_pids(stop_exes):
             time.sleep(0.1)
-        for app_pid in _exact_exe_pids(app_exe):
+        for app_pid in _exact_exe_pids(stop_exes):
             _stop_pid(app_pid, my_pid=my_pid, timeout_s=1.0)
         payload = {
             "token": token,
@@ -332,9 +359,10 @@ def watch_live_preview(
     scene: str,
     dark: bool,
     build_dir: Path | None = None,
+    slot_dir: Path | None = None,
     poll_interval_s: float = 0.5,
 ) -> None:
-    """Launch a single project-scoped live preview via Launch Services and exit when closed or replaced (F-20)."""
+    """Launch a single machine-wide live preview per preview bundle ID via Launch Services (F-20)."""
     prev_cfg = cfg["preview"]
     if not prev_cfg["enabled"]:
         raise PreviewError("preview.enabled is false in .agents/macos-app.json")
@@ -343,8 +371,8 @@ def watch_live_preview(
     if base_build.is_symlink():
         raise PreviewError(f"Refusing symlinked build directory: {base_build}")
     cache_build = base_build / ".preview-cache.noindex"
-    slot_dir = cache_build / "live"
     preview_id = f"{cfg['app']['bundleId']}{prev_cfg['bundleIdSuffix']}"
+    effective_slot_dir = slot_dir if slot_dir is not None else default_live_slot_dir(preview_id)
     expected_app_exe = cache_build / "app.noindex" / f"{cfg['app']['name']}.app" / "Contents" / "MacOS" / cfg["build"]["mainExecutable"]["name"]
     token = uuid.uuid4().hex
 
@@ -354,7 +382,7 @@ def watch_live_preview(
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
-        _claim_live_slot(slot_dir, token=token, lease_path=None, app_exe=expected_app_exe)
+        _claim_live_slot(effective_slot_dir, token=token, lease_path=None, app_exe=expected_app_exe)
         app_path = build_bundle(
             cfg,
             repo_root,
@@ -369,7 +397,7 @@ def watch_live_preview(
             lease = Path(tmp) / "lease"
             closed_marker = Path(f"{lease}.closed")
             lease.write_text("active\n", encoding="utf-8")
-            _claim_live_slot(slot_dir, token=token, lease_path=lease, app_exe=app_exe)
+            _claim_live_slot(effective_slot_dir, token=token, lease_path=lease, app_exe=app_exe)
             try:
                 env_args: list[str] = []
                 merged_env = {
@@ -386,7 +414,7 @@ def watch_live_preview(
                     if closed_marker.exists():
                         print("Preview window closed by user; stopping watcher.")
                         break
-                    if not _slot_is_ours(slot_dir, token):
+                    if not _slot_is_ours(effective_slot_dir, token):
                         print("Preview slot claimed by a newer preview; stopping watcher.")
                         break
                     if not lease.exists():
@@ -402,5 +430,159 @@ def watch_live_preview(
                     except OSError:
                         pass
     finally:
-        _release_live_slot(slot_dir, token)
+        _release_live_slot(effective_slot_dir, token)
         signal.signal(signal.SIGTERM, prev_sigterm)
+
+
+def _iter_source_files(repo_root: Path) -> Iterable[Path]:
+    skip_dirs = {".git", ".build", "build", "target", "node_modules", ".preview-cache.noindex"}
+    exts = {".swift", ".rs"}
+    for root_dir, dirnames, filenames in os.walk(repo_root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".build-")]
+        base = Path(root_dir)
+        for name in filenames:
+            p = base / name
+            if p.suffix in exts and not p.is_symlink():
+                yield p
+
+
+def _scan_running_app_processes(app_name: str, exe_name: str) -> tuple[list[int], list[int]]:
+    proc = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, check=False)
+    prod_suffix = f"/{app_name}.app/Contents/MacOS/{exe_name}"
+    preview_markers = (
+        f"/.preview-cache.noindex/live/{app_name}Preview.app/Contents/MacOS/{exe_name}Preview",
+        f"/.preview-cache.noindex/live/{app_name}.app/Contents/MacOS/{exe_name}",
+        f"/.preview-cache.noindex/app.noindex/{app_name}.app/Contents/MacOS/{exe_name}",
+    )
+    prod_pids: list[int] = []
+    live_preview_pids: list[int] = []
+    for line in (proc.stdout or "").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        comm = parts[1].strip()
+        if any(marker in comm for marker in preview_markers):
+            live_preview_pids.append(pid)
+        elif comm.endswith(prod_suffix) and "/.preview-cache.noindex/" not in comm:
+            prod_pids.append(pid)
+    return prod_pids, live_preview_pids
+
+
+def audit_app_boundaries(
+    cfg: dict[str, Any],
+    repo_root: Path,
+    *,
+    check_processes: bool = True,
+) -> dict[str, Any]:
+    """Audit F-20 (ephemeral single-instance preview) and F-21 (production single-instance) boundaries."""
+    findings: list[dict[str, Any]] = []
+    is_menu_bar = False
+    info_plist_rel = cfg["app"].get("infoPlist")
+    if info_plist_rel:
+        plist_path = repo_root / info_plist_rel
+        if plist_path.is_file() and not plist_path.is_symlink():
+            try:
+                plist_data = plistlib.loads(plist_path.read_bytes())
+                is_menu_bar = bool(plist_data.get("LSUIElement") or plist_data.get("LSBackgroundOnly"))
+            except Exception:
+                is_menu_bar = False
+
+    source_blobs: list[str] = []
+    for src in _iter_source_files(repo_root):
+        try:
+            source_blobs.append(src.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            continue
+    combined = "\n".join(source_blobs)
+
+    if is_menu_bar:
+        prod_guard_tokens = (
+            "SingleInstanceGuard",
+            "hasConflictingProductionInstance",
+            "runningApplications(withBundleIdentifier:",
+            "should_refuse_duplicate_instance",
+        )
+        if not any(tok in combined for tok in prod_guard_tokens):
+            findings.append({
+                "code": "missing_production_single_instance_guard",
+                "rule": "F-21",
+                "severity": "error",
+                "message": "Menu-bar app (LSUIElement) lacks a production single-instance guard against duplicate launches.",
+            })
+        if cfg["preview"]["enabled"]:
+            menubar_guard_tokens = (
+                "PreviewSessionGuard",
+                "shouldShowMenuBarIcon",
+                "should_show_menu_bar_icon",
+                "isPreviewProcess",
+                "is_preview_process",
+            )
+            if not any(tok in combined for tok in menubar_guard_tokens):
+                findings.append({
+                    "code": "missing_preview_menubar_guard",
+                    "rule": "F-20",
+                    "severity": "error",
+                    "message": "Menu-bar app with preview.enabled=true lacks a preview status-item suppression guard.",
+                })
+            close_tokens = (
+                "markClosedByUserIfLeased",
+                "mark_preview_closed_by_user",
+                '".closed"',
+                "'.closed'",
+            )
+            if not any(tok in combined for tok in close_tokens):
+                findings.append({
+                    "code": "missing_preview_close_to_exit",
+                    "rule": "F-20",
+                    "severity": "error",
+                    "message": "Menu-bar app with preview.enabled=true lacks a close-window-to-exit (<lease>.closed) hook.",
+                })
+
+    custom_preview = repo_root / "scripts" / "preview.sh"
+    if custom_preview.is_file() and not custom_preview.is_symlink():
+        try:
+            preview_text = custom_preview.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            preview_text = ""
+        if "live.slot.json" not in preview_text:
+            findings.append({
+                "code": "custom_preview_script_missing_single_instance_slot",
+                "rule": "F-20",
+                "severity": "error",
+                "message": "scripts/preview.sh does not enforce a locked live.slot.json single-instance slot.",
+            })
+
+    prod_pids: list[int] = []
+    live_preview_pids: list[int] = []
+    if check_processes:
+        prod_pids, live_preview_pids = _scan_running_app_processes(
+            cfg["app"]["name"], cfg["build"]["mainExecutable"]["name"]
+        )
+        if len(prod_pids) > 1:
+            findings.append({
+                "code": "duplicate_production_instances",
+                "rule": "F-21",
+                "severity": "error",
+                "pids": prod_pids,
+                "message": f"Multiple production instances running simultaneously: {prod_pids}",
+            })
+        if len(live_preview_pids) > 1:
+            findings.append({
+                "code": "duplicate_live_previews",
+                "rule": "F-20",
+                "severity": "error",
+                "pids": live_preview_pids,
+                "message": f"Multiple live preview instances running simultaneously: {live_preview_pids}",
+            })
+
+    return {
+        "isMenuBarApp": is_menu_bar,
+        "ok": len(findings) == 0,
+        "findings": findings,
+        "runningProductionPids": prod_pids,
+        "runningLivePreviewPids": live_preview_pids,
+    }

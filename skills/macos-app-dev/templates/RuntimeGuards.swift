@@ -1,6 +1,8 @@
 // Template: Runtime installation & secret storage guards for Xcode-less macOS Swift apps.
 // Citations: F-04 (owner-only 0700/0600 file secrets without Team ID), F-07 (ppid == 1), F-10 (App Translocation).
 
+import AppKit
+import Darwin
 import Foundation
 
 public enum AppInstallGuard {
@@ -75,6 +77,50 @@ public enum PreviewSessionGuard {
         guard let lease = environment[leaseEnvKey], !lease.isEmpty,
               FileManager.default.fileExists(atPath: lease) else { return }
         try? "closed\n".write(toFile: lease + ".closed", atomically: true, encoding: .utf8)
+    }
+}
+
+/// Production single-instance guard (F-21): prevent duplicate `open -n` or staged-bundle launches from creating a second menu-bar icon.
+public enum SingleInstanceGuard {
+    public static func hasConflictingProductionInstance(
+        currentPID: Int32,
+        otherPIDs: [Int32],
+        isPreview: Bool,
+        needsInstallation: Bool
+    ) -> Bool {
+        guard !isPreview, !needsInstallation else { return false }
+        return otherPIDs.contains { $0 != currentPID }
+    }
+
+    /// Call before `NSApplication.shared.run()`. Waits briefly in case an updater (Sparkle/install-dev) is finishing shutdown of the prior instance.
+    public static func ensureUniqueOrExit(isPreview: Bool, needsInstallation: Bool) {
+        guard !isPreview, !needsInstallation, let bundleID = Bundle.main.bundleIdentifier else { return }
+        let currentPID = getpid()
+        let activeOthers = {
+            NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { app in
+                guard app.processIdentifier != currentPID, !app.isTerminated else { return false }
+                if let url = app.bundleURL, AppInstallGuard.detectInstallIssue(bundleURL: url) != nil {
+                    return false
+                }
+                return true
+            }
+        }
+        var others = activeOthers()
+        guard hasConflictingProductionInstance(
+            currentPID: currentPID,
+            otherPIDs: others.map(\.processIdentifier),
+            isPreview: isPreview,
+            needsInstallation: needsInstallation
+        ) else { return }
+        for _ in 0..<10 {
+            if others.isEmpty { break }
+            Thread.sleep(forTimeInterval: 0.05)
+            others = activeOthers()
+        }
+        if let existing = others.first {
+            existing.activate()
+            exit(0)
+        }
     }
 }
 

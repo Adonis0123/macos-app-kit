@@ -356,8 +356,61 @@ class TestConfigAndLayout(unittest.TestCase):
             with mock.patch("macos_app_kit.preview.build_bundle", return_value=fake_app), \
                  mock.patch("macos_app_kit.preview.register_preview_bundle"), \
                  mock.patch("macos_app_kit.preview.subprocess.run", side_effect=fake_open):
-                watch_live_preview(cfg, t, scene="main", dark=False, build_dir=t / "build", poll_interval_s=0.02)
-            self.assertFalse((t / "build" / ".preview-cache.noindex" / "live" / "live.slot.json").exists())
+                watch_live_preview(
+                    cfg,
+                    t,
+                    scene="main",
+                    dark=False,
+                    build_dir=t / "build",
+                    slot_dir=t / "shared-slot",
+                    poll_interval_s=0.02,
+                )
+            self.assertFalse((t / "shared-slot" / "live.slot.json").exists())
+
+    def test_audit_app_boundaries_flags_and_accepts_menubar_guards(self) -> None:
+        from macos_app_kit.preview import audit_app_boundaries
+
+        base = json.loads((ROOT / "docs" / "examples" / "swiftpm-sparkle.macos-app.json").read_text(encoding="utf-8"))
+        base["app"]["infoPlist"] = "Resources/Info.plist"
+        base["preview"] = {"enabled": True, "scenes": ["main"]}
+        cfg = validate_config(base)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "Resources").mkdir()
+            (repo / "Sources").mkdir()
+            (repo / "scripts").mkdir()
+            (repo / "Resources" / "Info.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict><key>LSUIElement</key><true/></dict></plist>\n',
+                encoding="utf-8",
+            )
+            (repo / "Sources" / "App.swift").write_text("final class App {}\n", encoding="utf-8")
+            (repo / "scripts" / "preview.sh").write_text("#!/usr/bin/env bash\nopen -n App.app\n", encoding="utf-8")
+
+            bad = audit_app_boundaries(cfg, repo, check_processes=False)
+            self.assertTrue(bad["isMenuBarApp"])
+            self.assertFalse(bad["ok"])
+            codes = {f["code"] for f in bad["findings"]}
+            self.assertEqual(
+                codes,
+                {
+                    "missing_production_single_instance_guard",
+                    "missing_preview_menubar_guard",
+                    "missing_preview_close_to_exit",
+                    "custom_preview_script_missing_single_instance_slot",
+                },
+            )
+
+            # Adding F-20 and F-21 guards plus live.slot.json clears every boundary finding.
+            (repo / "Sources" / "App.swift").write_text(
+                "let _ = SingleInstanceGuard.ensureUniqueOrExit\n"
+                "let _ = PreviewSessionGuard.shouldShowMenuBarIcon\n"
+                "let _ = PreviewSessionGuard.markClosedByUserIfLeased\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "preview.sh").write_text("#!/usr/bin/env bash\n# live.slot.json\n", encoding="utf-8")
+            good = audit_app_boundaries(cfg, repo, check_processes=False)
+            self.assertTrue(good["ok"], msg=f"unexpected findings: {good['findings']}")
 
 
 if __name__ == "__main__":
