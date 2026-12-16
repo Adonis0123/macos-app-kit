@@ -275,6 +275,90 @@ class TestConfigAndLayout(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 mod.check_no_symlinks(link_dir)
 
+    def test_live_preview_single_instance_slot_and_user_close_exit(self) -> None:
+        from unittest import mock
+
+        from macos_app_kit.preview import (
+            _claim_live_slot,
+            _is_safe_lease_path,
+            _release_live_slot,
+            _slot_is_ours,
+            watch_live_preview,
+        )
+
+        self.assertFalse(_is_safe_lease_path("/etc/hosts"))
+        self.assertFalse(_is_safe_lease_path("relative/lease"))
+        self.assertFalse(_is_safe_lease_path(str(ROOT / "README.md")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            slot_dir = t / "live"
+            lease1 = t / "lease-1"
+            lease2 = t / "lease-2"
+            lease1.write_text("active\n", encoding="utf-8")
+            lease2.write_text("active\n", encoding="utf-8")
+            fake_exe = t / "FakePreview.app" / "Contents" / "MacOS" / "FakePreview"
+
+            # Spawn a harmless dummy watcher whose argv carries our test marker so _claim_live_slot stops it by exact PID.
+            dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "macos-dev.py"])
+            try:
+                slot_dir.mkdir(parents=True, exist_ok=True)
+                (slot_dir / "live.slot.json").write_text(
+                    json.dumps({
+                        "token": "tok-old",
+                        "watcherPid": dummy.pid,
+                        "leasePath": str(lease1),
+                        "appExecutable": str(fake_exe),
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                _claim_live_slot(slot_dir, token="tok-new", lease_path=lease2, app_exe=fake_exe)
+                self.assertIsNotNone(dummy.wait(timeout=3))
+                self.assertFalse(lease1.exists())
+                self.assertTrue(_slot_is_ours(slot_dir, "tok-new"))
+                self.assertFalse(_slot_is_ours(slot_dir, "tok-old"))
+
+                # Old owner releasing its slot must NOT delete the newer owner's slot.
+                _release_live_slot(slot_dir, "tok-old")
+                self.assertTrue(_slot_is_ours(slot_dir, "tok-new"))
+
+                # Newer owner releasing its own slot clears live.slot.json cleanly.
+                _release_live_slot(slot_dir, "tok-new")
+                self.assertFalse((slot_dir / "live.slot.json").exists())
+            finally:
+                if dummy.poll() is None:
+                    dummy.terminate()
+                    dummy.wait(timeout=3)
+
+            # watch_live_preview must exit cleanly as soon as the app writes <lease>.closed (user closed preview window).
+            base = json.loads((ROOT / "docs" / "examples" / "swiftpm-sparkle.macos-app.json").read_text(encoding="utf-8"))
+            base["preview"] = {
+                "enabled": True,
+                "bundleIdSuffix": ".preview",
+                "stubEnv": {"SAMPLE_STUBS": "1"},
+                "sceneEnvVar": "SAMPLE_SCENE",
+                "darkEnvVar": "SAMPLE_DARK",
+                "outputEnvVar": "SAMPLE_OUTPUT",
+                "leaseEnvVar": "SAMPLE_LEASE",
+                "scenes": ["main"],
+            }
+            cfg = validate_config(base)
+            fake_app = t / "build" / ".preview-cache.noindex" / "app.noindex" / "SampleApp.app"
+            (fake_app / "Contents" / "MacOS").mkdir(parents=True)
+
+            def fake_open(cmd, **kw):
+                for idx, arg in enumerate(cmd):
+                    if arg == "--env" and idx + 1 < len(cmd) and cmd[idx + 1].startswith("SAMPLE_LEASE="):
+                        lpath = Path(cmd[idx + 1].split("=", 1)[1])
+                        Path(f"{lpath}.closed").write_text("closed\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch("macos_app_kit.preview.build_bundle", return_value=fake_app), \
+                 mock.patch("macos_app_kit.preview.register_preview_bundle"), \
+                 mock.patch("macos_app_kit.preview.subprocess.run", side_effect=fake_open):
+                watch_live_preview(cfg, t, scene="main", dark=False, build_dir=t / "build", poll_interval_s=0.02)
+            self.assertFalse((t / "build" / ".preview-cache.noindex" / "live" / "live.slot.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

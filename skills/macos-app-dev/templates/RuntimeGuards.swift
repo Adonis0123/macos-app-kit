@@ -37,6 +37,47 @@ public enum AppInstallGuard {
     }
 }
 
+/// First-principles preview boundary (F-20): keep the menu bar exclusive to the installed app and exit on window close.
+public enum PreviewSessionGuard {
+    public static func isPreviewProcess(
+        previewBundleID: String,
+        stubEnvKey: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if let stubEnvKey, environment[stubEnvKey] == "1" {
+            return true
+        }
+        return Bundle.main.bundleIdentifier == previewBundleID
+    }
+
+    /// Menu-bar apps should never create a duplicate NSStatusItem when running as an ephemeral `.preview` canvas.
+    public static func shouldShowMenuBarIcon(isPreview: Bool) -> Bool {
+        !isPreview
+    }
+
+    /// Live interactive previews terminate once their last visible window/panel closes; snapshot renders control exit explicitly.
+    public static func shouldTerminateAfterWindowDismiss(
+        isLivePreview: Bool,
+        isSnapshotRender: Bool,
+        hasVisiblePreviewWindow: Bool,
+        defaultResult: Bool
+    ) -> Bool {
+        if isSnapshotRender { return false }
+        if isLivePreview { return !hasVisiblePreviewWindow }
+        return defaultResult
+    }
+
+    /// Notify the watcher that the user closed the preview window (only while the lease is still active, not during a rebuild).
+    public static func markClosedByUserIfLeased(
+        leaseEnvKey: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        guard let lease = environment[leaseEnvKey], !lease.isEmpty,
+              FileManager.default.fileExists(atPath: lease) else { return }
+        try? "closed\n".write(toFile: lease + ".closed", atomically: true, encoding: .utf8)
+    }
+}
+
 /// Owner-only file secret store (`0700` dir, `0600` atomic write) to prevent Keychain prompts after self-signed updates (F-04).
 public final class OwnerOnlySecretStore {
     private let fileURL: URL

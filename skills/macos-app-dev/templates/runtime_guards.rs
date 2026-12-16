@@ -63,3 +63,21 @@ pub fn write_owner_only_secret(dir: &Path, file_name: &str, payload: &[u8]) -> i
     }
     Ok(())
 }
+
+/// Preview-session boundary helpers (F-20): keep menu-bar icons exclusive to the installed app and signal user window close.
+pub fn is_preview_process(stub_env_key: &str) -> bool {
+    std::env::var(stub_env_key).is_ok_and(|v| v == "1")
+}
+
+pub fn should_show_menu_bar_icon(is_preview: bool) -> bool {
+    !is_preview
+}
+
+pub fn mark_preview_closed_by_user(lease_env_key: &str) {
+    if let Ok(lease) = std::env::var(lease_env_key) {
+        let lease_path = Path::new(&lease);
+        if !lease.is_empty() && lease_path.exists() {
+            let _ = fs::write(format!("{lease}.closed"), b"closed\n");
+        }
+    }
+}

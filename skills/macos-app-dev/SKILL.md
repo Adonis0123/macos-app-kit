@@ -36,7 +36,7 @@ Run scripts directly using this skill's directory (`<skill-dir>/scripts/...`). N
 | 2. Infer config (first run) | `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> init-config` | Show inferred `.agents/macos-app.json`; write only after user confirms |
 | 3. Init local cert (once) | `bash <skill-dir>/scripts/create-signing-cert.sh --name "<CN>" --slug "<slug>"` | Create RSA 2048 `.p12` outside git; hand off keychain import via `handoff.sh` |
 | 4. Build & sign `.app` | `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> bundle` | Compile, scrub RPATHs/paths (`F-09`, `F-17`), inside-out sign (`F-05`, `F-06`) |
-| 5. Preview / snapshots | `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> preview --scene <s> --snapshot /abs/prefix` | Launch Services `.preview` isolation without stealing focus (`F-07`, `F-08`) |
+| 5. Preview / snapshots | `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> preview --scene <s> --snapshot /abs/prefix` | Launch Services `.preview` isolation without stealing focus; live preview is single-instance, hides menu-bar icon, and exits on window close (`F-07`, `F-08`, `F-20`) |
 | 6. Scene matrix diff | `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> screenshots --before HEAD` | Compare Light & Dark renders against a Git commit |
 | 7. Local install | `python3 <skill-dir>/scripts/macos-dev.py --repo <dir> install-dev` | Multi-process transaction + rollback + `TCC.db` `csreq` check (exit `2` = user grant needed) |
 
