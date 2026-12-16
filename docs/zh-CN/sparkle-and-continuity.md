@@ -18,3 +18,9 @@
 - 新标签 `vX.Y.Z` 必须严格大于上一版，整型 `CFBundleVersion` 必须严格递增；
 - `CFBundleIdentifier`、`SUFeedURL`、`SUPublicEDKey` 与二进制 `Designated Requirement` 必须连续一致（计划迁移证书时需显式传 `--allow-cert-migration`）；
 - 使用硬链接 `ExitStack` 原子提升构建产物，任意一步失败都不污染 `build/` 下的正式输出文件。
+
+## 4. 可选的增量更新（`F-19`）
+
+`updates.deltaUpdates` 默认关闭。要为单个应用开启，请同时启用 `updates.enabled`。Sparkle 工具需支持 `generate_appcast --versions` 和 `BinaryDelta apply`。上一公开版本必须提供签名清单和带版本号的 ZIP。打包工具先验证旧 ZIP，再交给 Sparkle。首次发布、计划迁移证书或跳过 GitHub 连续性检查后现场签名时，只提供完整 ZIP。签名校验失败会中止准备。
+
+更新清单保留当前版本和完整 ZIP。Sparkle 可以附带一个从上一构建升级的小补丁。打包工具核对补丁的来源构建号、地址、长度和签名，在本机还原应用，再与签名候选版本比对。复用清单时，引用的补丁须在清单同一目录。获得授权后创建草稿时，附上 `SHA256SUMS.txt` 和其中列出的所有文件。发布后检查补丁和完整 ZIP 的下载链接。

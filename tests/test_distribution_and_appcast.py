@@ -17,7 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "shared"))
 
-from macos_app_kit.config import validate_config  # noqa: E402
+from macos_app_kit.config import ConfigError, validate_config  # noqa: E402
 from macos_app_kit.distribution_check import (  # noqa: E402
     DistributionError,
     assess_policy_and_gatekeeper,
@@ -46,6 +46,15 @@ RELEASE_TEMPLATES = ROOT / "skills" / "macos-app-release" / "templates"
 
 
 class TestDistributionAndAppcast(unittest.TestCase):
+    def test_delta_updates_are_opt_in(self) -> None:
+        raw = json.loads((ROOT / "docs/examples/swiftpm-sparkle.macos-app.json").read_text())
+        self.assertFalse(validate_config(raw)["updates"]["deltaUpdates"])
+        raw["updates"]["deltaUpdates"] = True
+        self.assertTrue(validate_config(raw)["updates"]["deltaUpdates"])
+        raw["updates"]["deltaUpdates"] = "false"
+        with self.assertRaises(ConfigError):
+            validate_config(raw)
+
     def _proc(self, code: int, data: bytes) -> subprocess.CompletedProcess[bytes]:
         return subprocess.CompletedProcess([], code, data, b"")
 
@@ -346,6 +355,9 @@ class TestDistributionAndAppcast(unittest.TestCase):
                 )
             gen_calls = [c for c in seen_cmds if c[0][0].endswith("generate_appcast")]
             self.assertEqual(len(gen_calls), 1)
+            command = gen_calls[0][0]
+            self.assertEqual(command[command.index("--maximum-deltas") + 1], "0")
+            self.assertNotIn("--versions", command)
             self.assertIn("--ed-key-file", gen_calls[0][0])
             self.assertNotIn("--account", gen_calls[0][0])
             self.assertEqual(gen_calls[0][1], b"secret-ed-key")
@@ -660,6 +672,8 @@ console.log("GUIDE_JS_RACE_AND_ERROR_OK");
 
             custom_feed_url = "https://updates.example.com/example-owner/sample/appcast.xml"
             feed_path = tdir / "appcast.xml"
+            patch_path = tdir / "SampleApp42-41.delta"
+            patch_feed = tdir / "delta.xml"
             unsigned_feed_path = tdir / "unsigned.xml"
 
             # Generate Curve25519 keypair, sign ZIP, and embed Sparkle signed-feed trailer in XML
@@ -692,6 +706,19 @@ try bodyData.write(to: URL(fileURLWithPath: "{unsigned_feed_path}"))
 let feedSigB64 = try priv.signature(for: bodyData).base64EncodedString()
 let signedXml = xmlBody + "<!-- sparkle-signatures:\\nedSignature: \\(feedSigB64)\\nlength: \\(bodyData.count)\\n-->\\n"
 try Data(signedXml.utf8).write(to: URL(fileURLWithPath: "{feed_path}"))
+let patch = Data("small patch".utf8)
+try patch.write(to: URL(fileURLWithPath: "{patch_path}"))
+let sig = try priv.signature(for: patch).base64EncodedString()
+let deltas = \"\"\"
+<sparkle:deltas>
+  <enclosure url="https://github.com/example-owner/sample/releases/download/v1.2.3/SampleApp42-41.delta"
+             length="\\(patch.count)" sparkle:deltaFrom="41" sparkle:edSignature="\\(sig)"/>
+</sparkle:deltas>
+\"\"\"
+var xml = xmlBody.replacingOccurrences(of: "</item>", with: deltas + "</item>")
+let xmlSignature = try priv.signature(for: Data(xml.utf8)).base64EncodedString()
+xml += "<!-- sparkle-signatures:\\nedSignature: \\(xmlSignature)\\nlength: \\(xml.utf8.count)\\n-->\\n"
+try Data(xml.utf8).write(to: URL(fileURLWithPath: "{patch_feed}"))
 print(pubB64)
 """,
                 encoding="utf-8",
@@ -718,6 +745,22 @@ print(pubB64)
                 text=True,
             )
             self.assertEqual(ok.returncode, 0, msg=ok.stderr + ok.stdout)
+
+            def verify_patch(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["swift", str(VERIFY_SWIFT), "SampleApp", str(info_path), str(patch_feed), str(zip_path),
+                     "example-owner/sample", custom_feed_url, *args], capture_output=True, text=True,
+                )
+
+            valid = verify_patch("41")
+            self.assertEqual(valid.returncode, 0, msg=valid.stderr)
+            self.assertNotEqual(verify_patch("40").returncode, 0)
+            self.assertNotEqual(verify_patch().returncode, 0)
+            patch_path.write_bytes(b"small PATCH")
+            self.assertNotEqual(verify_patch("41").returncode, 0)
+            patch_path.unlink()
+            self.assertNotEqual(verify_patch("41").returncode, 0)
+            self.assertEqual(verify_patch("--archive-only").returncode, 0)
 
             # 2. Unsigned XML feed (even with valid ZIP signature) -> MUST REJECT
             unsigned = subprocess.run(

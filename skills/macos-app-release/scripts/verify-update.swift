@@ -1,5 +1,5 @@
 // Independent EdDSA (Curve25519) archive & signed-feed appcast consistency check (F-14).
-// Usage: swift verify-update.swift <AppName> <Info.plist> <appcast.xml> <Archive.zip> <owner/repo> [expectedFeedURL]
+// Usage: swift verify-update.swift <AppName> <Info.plist> <appcast.xml> <Archive.zip> <owner/repo> [expectedFeedURL [previousBuild | --archive-only]]
 import CryptoKit
 import Foundation
 
@@ -52,9 +52,32 @@ func verifySignedFeed(_ rawFeed: Data, publicKey: Curve25519.Signing.PublicKey) 
     }
 }
 
+func verifyDelta(_ item: XMLElement, from previous: String?, app: String, build: String, version: String,
+                 repo: String, feed: URL, archiveSize: Int, key: Curve25519.Signing.PublicKey) throws {
+    let groups = item.children?.compactMap { $0 as? XMLElement }.filter { $0.localName == "deltas" } ?? []
+    guard !groups.isEmpty else { return }
+    guard groups.count == 1, groups[0].uri == "http://www.andymatuschak.org/xml-namespaces/sparkle",
+          groups[0].elements(forName: "enclosure").count == 1,
+          let entry = groups[0].elements(forName: "enclosure").first,
+          let previous, let old = UInt64(previous), let current = UInt64(build), old < current,
+          entry.attribute(forName: "sparkle:deltaFrom")?.stringValue == previous
+    else { stop("Unexpected delta or invalid source build.") }
+    let name = "\(app)\(build)-\(previous).delta"
+    let file = feed.deletingLastPathComponent().appendingPathComponent(name)
+    let properties = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+    guard properties.isRegularFile == true, properties.isSymbolicLink != true,
+          let count = properties.fileSize, count > 0, count < archiveSize,
+          entry.attribute(forName: "length")?.stringValue == String(count),
+          let base = URL(string: "https://github.com/\(repo)/releases/download/v\(version)/"),
+          entry.attribute(forName: "url")?.stringValue == base.appendingPathComponent(name).absoluteString,
+          let signature = entry.attribute(forName: "sparkle:edSignature")?.stringValue.flatMap({ Data(base64Encoded: $0) }),
+          key.isValidSignature(signature, for: try Data(contentsOf: file, options: .mappedIfSafe))
+    else { stop("Delta metadata or signature mismatch.") }
+}
+
 let args = CommandLine.arguments
-guard args.count == 6 || args.count == 7 else {
-    stop("Expected <AppName> <Info.plist> <appcast.xml> <ZIP> <owner/repository> [expectedFeedURL].")
+guard (6...8).contains(args.count) else {
+    stop("Expected <AppName> <Info.plist> <appcast.xml> <ZIP> <owner/repository> [expectedFeedURL [previousBuild | --archive-only]].")
 }
 
 let appName = args[1]
@@ -62,7 +85,7 @@ let infoPath = args[2]
 let feedPath = args[3]
 let zipPath = args[4]
 let repo = args[5]
-let expectedFeedURL = args.count == 7
+let expectedFeedURL = args.count >= 7
     ? args[6]
     : "https://github.com/\(repo)/releases/latest/download/appcast.xml"
 
@@ -111,6 +134,10 @@ do {
 
     guard key.isValidSignature(signature, for: bytes) else {
         stop("ZIP signature mismatch. Check the archive and Sparkle key pair.")
+    }
+    if args.last != "--archive-only" {
+        try verifyDelta(item, from: args.count == 8 ? args[7] : nil, app: appName, build: build, version: version,
+                        repo: repo, feed: URL(fileURLWithPath: feedPath), archiveSize: bytes.count, key: key)
     }
     print("Verified \(appName) \(version) (\(build)), macOS \(minimum), \(bytes.count) bytes (archive + signed feed).")
 } catch {

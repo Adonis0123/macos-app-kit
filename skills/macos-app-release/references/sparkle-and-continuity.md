@@ -21,3 +21,9 @@ Against the latest non-draft GitHub Release (`gh release view`):
 - New integer `CFBundleVersion` must be strictly greater than previous `CFBundleVersion`.
 - `CFBundleIdentifier`, `SUFeedURL`, `SUPublicEDKey` (when updates enabled), and `Designated Requirement` must match (unless `--allow-cert-migration` is explicitly supplied during a planned transition).
 - Atomic promotion (`ExitStack` hardlinks) prevents partial release output promotion on failure.
+
+## 4. Optional delta updates (`F-19`)
+
+`updates.deltaUpdates` defaults to `false`. Enable it per application with `updates.enabled` and Sparkle tools supporting `generate_appcast --versions` and `BinaryDelta apply`. The previous public release must have a signed appcast and a versioned ZIP. The signer verifies the old ZIP before offering it to Sparkle. A missing predecessor on the first release, a planned certificate migration, or signing without GitHub continuity checks yields only the full ZIP. Invalid signatures stop release preparation.
+
+The feed contains the current release and its full ZIP. Sparkle may include one smaller patch from the preceding build. Preparation verifies its source build, URL, length and signature, applies it locally and checks the restored application against the signed candidate. A prebuilt feed must have its referenced patch beside it. When creating an approved draft, include the checksum file and every asset it names. Check both URLs after publishing.

@@ -569,6 +569,11 @@
           "type": "boolean",
           "default": false
         },
+        "deltaUpdates": {
+          "type": "boolean",
+          "default": false,
+          "description": "Offer a signed patch from the previous stable release alongside the full ZIP."
+        },
         "account": {
           "type": "string",
           "minLength": 1,

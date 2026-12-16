@@ -491,7 +491,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
 
     # updates
     upd_in = _require_dict(root.get("updates", {}), "updates")
-    _reject_unknown_keys(upd_in, {"enabled", "account", "sparkleBinDir", "feedUrlTemplate"}, "updates")
+    _reject_unknown_keys(upd_in, {"enabled", "deltaUpdates", "account", "sparkleBinDir", "feedUrlTemplate"}, "updates")
     feed_tpl = _require_str(
         upd_in.get("feedUrlTemplate", "https://github.com/{repository}/releases/latest/download/appcast.xml"),
         "updates.feedUrlTemplate",
@@ -500,6 +500,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
         raise ConfigError("updates.feedUrlTemplate: must use https://")
     updates = {
         "enabled": _require_bool(upd_in.get("enabled", False), "updates.enabled"),
+        "deltaUpdates": _require_bool(upd_in.get("deltaUpdates", False), "updates.deltaUpdates"),
         "account": _require_str(upd_in["account"], "updates.account") if "account" in upd_in else None,
         "sparkleBinDir": validate_rel_path(upd_in.get("sparkleBinDir", ".build/artifacts/sparkle/Sparkle/bin"), "updates.sparkleBinDir"),
         "feedUrlTemplate": feed_tpl,

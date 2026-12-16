@@ -41,6 +41,8 @@ Run scripts from `<skill-dir>/scripts/`. Keep all publishing, tagging, notarizat
 | 6. Sign update feed (if `updates.enabled`) | `python3 <skill-dir>/scripts/macos-release.py --repo <dir> make-appcast --account <name>` | Generate & Curve25519-verify `appcast.xml` via `verify-update.swift` (`F-14`) |
 | 7. Stage & check continuity | `python3 <skill-dir>/scripts/macos-release.py --repo <dir> prepare-release vX.Y.Z` | Verify monotonic version/build, previous release compatibility, ZIP leak rescan, Cask, SHA256SUMS, and bilingual notes |
 
+For apps that opt in with `updates.deltaUpdates`, follow the [delta release checks](references/sparkle-and-continuity.md) (`F-19`). When preparing an authorized release handoff, include `SHA256SUMS.txt` and every asset listed in it. A signed feed may reference a `.delta` file alongside the full ZIP. Never collect patches by globbing previous builds.
+
 ## References & Templates
 
 - [community-vs-notarized.md](references/community-vs-notarized.md) — Track policy differences and entitlements boundaries

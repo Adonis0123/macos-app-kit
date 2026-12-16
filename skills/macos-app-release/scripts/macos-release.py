@@ -201,6 +201,10 @@ def main() -> int:
                 skip_github_checks=args.skip_github_checks,
             )
             print(f"Prepared {args.tag} assets under {out}. Nothing was published.")
+            if cfg["updates"].get("deltaUpdates") and cfg["updates"]["enabled"]:
+                for line in (out / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+                    if line.endswith(".delta"):
+                        print(f"Include the signed update patch in the release: {line.split('  ', 1)[1]}")
             return 0
     except (ConfigError, PackagingError, DistributionError, ReleaseError, SigningError) as exc:
         print(f"error: {exc}", file=sys.stderr)

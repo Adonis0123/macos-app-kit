@@ -40,7 +40,7 @@ Each consumer repository keeps one declarative config validated against [macos-a
 - `signing` — stable local identity, optional env prefix, `disable-library-validation` policy (`F-05`), path-leak gate (`F-17`)
 - `permissions` — `TCC.db` services (`optional` flag and component mapping)
 - `preview` — isolated `.preview` scenes and stub env variables
-- `updates` — Sparkle toggle, keychain account, feed URL template
+- `updates` — Sparkle toggle, keychain account, feed URL template and [optional delta updates](skills/macos-app-release/references/sparkle-and-continuity.md) (`deltaUpdates` defaults to `false`)
 - `packaging` — `dmgbuild` layout & offline install guide, Homebrew Cask options
 
 See examples in [docs/examples/](docs/examples/).

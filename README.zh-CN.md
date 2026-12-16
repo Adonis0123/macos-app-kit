@@ -40,7 +40,7 @@ npx skills add Adonis0123/macos-app-kit
 - `signing` — 固定证书名、环境变量前缀、`disable-library-validation` 策略（`F-05`）、防路径泄露门禁（`F-17`）
 - `permissions` — 需核查的 TCC 权限列表（支持 `optional` 与归属组件）
 - `preview` — 隔离 `.preview` 场景与调试环境变量
-- `updates` — Sparkle 开关、钥匙串账号与更新源模板
+- `updates` — Sparkle 开关、钥匙串账号、更新源模板与[可选增量更新](docs/zh-CN/sparkle-and-continuity.md)（`deltaUpdates` 默认关闭）
 - `packaging` — DMG 布局和离线安装帮助、Homebrew Cask 配置
 
 配置示例见 [docs/examples/](docs/examples/)。
