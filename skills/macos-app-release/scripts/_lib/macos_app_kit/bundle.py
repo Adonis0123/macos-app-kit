@@ -7,6 +7,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -105,7 +106,12 @@ def _swiftpm_build(pkg_dir: Path, archs: list[str], require_universal: bool) -> 
         flags: list[str] = []
         for a in selected_archs:
             flags.extend(["--arch", a])
-        build_proc = subprocess.run(["swift", "build", "-j", "4", "-c", "release", *flags], cwd=pkg_dir, check=False)
+        build_proc = subprocess.run(
+            ["swift", "build", "-j", "4", "-c", "release", *flags],
+            cwd=pkg_dir,
+            stdout=sys.stderr,
+            check=False,
+        )
         if build_proc.returncode != 0:
             return None
         show_proc = subprocess.run(
@@ -124,7 +130,7 @@ def _swiftpm_build(pkg_dir: Path, archs: list[str], require_universal: bool) -> 
         return bin_dir
     if len(archs) > 1 and not require_universal:
         host_arch = os.uname().machine
-        print(f"note: multi-arch swift build ({' '.join(archs)}) failed; falling back to host arch {host_arch}.")
+        print(f"note: multi-arch swift build ({' '.join(archs)}) failed; falling back to host arch {host_arch}.", file=sys.stderr)
         fallback = _run([host_arch])
         if fallback is not None:
             return fallback
@@ -227,7 +233,7 @@ def _cargo_build(
     except BundleError:
         if require_universal:
             raise
-        print(f"note: multi-arch cargo build ({' '.join(archs)}) failed; falling back to host arch {host_arch}.")
+        print(f"note: multi-arch cargo build ({' '.join(archs)}) failed; falling back to host arch {host_arch}.", file=sys.stderr)
         bin_dir, produced = _run_cargo_once(cfg, pkg_dir, env, target=None)
         return bin_dir, produced, bin_dir.parent.resolve()
 
@@ -551,7 +557,7 @@ def build_bundle(
     cargo_target_roots: tuple[Path, ...] = ()
     cargo_uni_tmp: tempfile.TemporaryDirectory[str] | None = None
     if cfg["build"].get("command"):
-        res = subprocess.run(cfg["build"]["command"], cwd=pkg_dir, check=False)
+        res = subprocess.run(cfg["build"]["command"], cwd=pkg_dir, stdout=sys.stderr, check=False)
         if res.returncode != 0:
             raise BundleError(f"Build command failed with exit code {res.returncode}")
         bin_dir = pkg_dir
@@ -847,7 +853,7 @@ def _assemble_and_sign_bundle(
         )
 
     if is_developer_id_identity(identity) and sparkle_key is None and cfg["updates"]["enabled"]:
-        print("note: Developer ID build signed without SPARKLE_PUBLIC_KEY; in-app updates disabled.")
+        print("note: Developer ID build signed without SPARKLE_PUBLIC_KEY; in-app updates disabled.", file=sys.stderr)
 
     return app_dir
 

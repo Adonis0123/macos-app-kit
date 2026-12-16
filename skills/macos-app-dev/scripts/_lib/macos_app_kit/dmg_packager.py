@@ -10,6 +10,7 @@ import plistlib
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import zlib
 from contextlib import ExitStack
@@ -675,7 +676,7 @@ def package_dmg_and_zip(
         guide_file: Path | None = None
 
         if dmg_cfg.get("artworkCommand"):
-            subprocess.run([*dmg_cfg["artworkCommand"], str(stage)], cwd=pkg_dir, check=True)
+            subprocess.run([*dmg_cfg["artworkCommand"], str(stage)], cwd=pkg_dir, stdout=sys.stderr, check=True)
             if dmg_cfg["includeOfflineGuide"]:
                 guide_file = stage / dmg_cfg["guideName"]
                 if not guide_file.is_file():
@@ -714,7 +715,7 @@ def package_dmg_and_zip(
         if guide_file is not None:
             cmd.extend(["-D", f"guide={guide_file}"])
         cmd.extend([app_name, str(stage_dmg)])
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, stdout=sys.stderr, check=True)
 
         if sign_identity and sign_identity != "-":
             sign_cmd = ["codesign", "--force", "--sign", sign_identity]
