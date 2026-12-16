@@ -15,7 +15,13 @@ if str(LIB_DIR) not in sys.path:
 
 from macos_app_kit.bundle import BundleError, app_output_path, build_bundle
 from macos_app_kit.config import ConfigError, infer_config, load_config, resolve_env
-from macos_app_kit.install_dev import InstallError, PermissionNeededError, install_dev
+from macos_app_kit.install_dev import (
+    InstallError,
+    PermissionNeededError,
+    extract_github_repository,
+    install_dev,
+    read_installed_sparkle_config,
+)
 from macos_app_kit.macho_signing import SigningError, verify_identity_available
 from macos_app_kit.preview import PreviewError, audit_app_boundaries, capture_scene_matrix, render_snapshot, watch_live_preview
 
@@ -91,6 +97,11 @@ def main() -> int:
     p_inst.add_argument("--build-dir", help="Override build directory")
     p_inst.add_argument("--install-dir", help="Override install dir (default: /Applications)")
     p_inst.add_argument("--new-cert", action="store_true", help="Allow certificate change (resets TCC grants)")
+    p_inst.add_argument(
+        "--allow-disable-updates",
+        action="store_true",
+        help="Allow replacing a Sparkle-enabled installed app with a build that omits SUPublicEDKey/SUFeedURL",
+    )
     p_inst.add_argument("--no-launch", action="store_true", help="Skip /usr/bin/open verification (headless tests only)")
     p_inst.add_argument("--skip-build", action="store_true", help="Install existing build/app.noindex bundle without rebuilding")
 
@@ -134,12 +145,33 @@ def main() -> int:
             print(app)
             return 0
         if args.command == "install-dev":
+            install_dir = Path(args.install_dir).resolve() if args.install_dir else None
             if args.skip_build:
                 built_app = app_output_path(cfg, build_dir or (repo / "build"))
             else:
                 host_arch = [os.uname().machine]
-                built_app = build_bundle(cfg, repo, build_dir=build_dir, archs_override=host_arch)
-            install_dir = Path(args.install_dir).resolve() if args.install_dir else None
+                sparkle_key_override: str | None = None
+                release_repo_override: str | None = None
+                if cfg["updates"]["enabled"] and not args.allow_disable_updates and not resolve_env(cfg, "SPARKLE_PUBLIC_KEY"):
+                    target_root = install_dir or Path(resolve_env(cfg, "INSTALL_DIR") or "/Applications")
+                    existing_dest = target_root / f"{cfg['app']['name']}.app"
+                    installed_key, installed_feed = read_installed_sparkle_config(existing_dest)
+                    if installed_key:
+                        sparkle_key_override = installed_key
+                        release_repo_override = (
+                            resolve_env(cfg, "RELEASE_REPOSITORY")
+                            or extract_github_repository(installed_feed)
+                            or cfg["app"].get("repository")
+                        )
+                        print(f"==> Inheriting Sparkle update config from {existing_dest}")
+                built_app = build_bundle(
+                    cfg,
+                    repo,
+                    build_dir=build_dir,
+                    archs_override=host_arch,
+                    sparkle_public_key_override=sparkle_key_override,
+                    release_repository_override=release_repo_override,
+                )
             dest = install_dev(
                 cfg,
                 repo,
@@ -147,6 +179,7 @@ def main() -> int:
                 install_dir=install_dir,
                 build_dir=build_dir,
                 new_cert=args.new_cert,
+                allow_disable_updates=args.allow_disable_updates,
                 launch=not args.no_launch,
             )
             print(f"Installed {dest}")

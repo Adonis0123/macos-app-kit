@@ -1016,6 +1016,69 @@ class TestFaultInjection(unittest.TestCase):
             self.assertNotEqual(refused3.returncode, 0)
             self.assertFalse((git_repo / "sub").exists())
 
+    def test_fault_10_install_dev_preserves_and_guards_sparkle_update_config(self) -> None:
+        import base64
+
+        from macos_app_kit.install_dev import extract_github_repository, read_installed_sparkle_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, repo, app_new, install_dir, dest = self._prepare_old_and_new_apps(root)
+            key_a = base64.b64encode(bytes(range(1, 33))).decode("ascii")
+            key_b = base64.b64encode(bytes(range(33, 65))).decode("ascii")
+            feed_url = "https://github.com/Adonis0123/sample-app/releases/latest/download/appcast.xml"
+
+            dest_plist = dest / "Contents" / "Info.plist"
+            pdata = plistlib.loads(dest_plist.read_bytes())
+            pdata["SUPublicEDKey"] = key_a
+            pdata["SUFeedURL"] = feed_url
+            dest_plist.write_bytes(plistlib.dumps(pdata, fmt=plistlib.FMT_XML))
+
+            self.assertEqual(read_installed_sparkle_config(dest), (key_a, feed_url))
+            self.assertEqual(extract_github_repository(feed_url), "Adonis0123/sample-app")
+
+            orig_run = subprocess.run
+
+            def fake_codesign(cmd, *a, **kw):
+                if cmd[:2] == ["codesign", "--verify"]:
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                return orig_run(cmd, *a, **kw)
+
+            # 1) Replacing a Sparkle-enabled installed app with an unkeyed build must fail BEFORE stopping/replacing.
+            with mock.patch("macos_app_kit.install_dev.codesign_details", return_value=("Authority=Mock\n", ["Authority=Mock"])), \
+                 mock.patch("macos_app_kit.install_dev.designated_requirement", return_value='identifier "io.example.tinystub"'), \
+                 mock.patch("macos_app_kit.install_dev.subprocess.run", side_effect=fake_codesign):
+                with self.assertRaises(InstallError) as ctx:
+                    install_dev(cfg, repo, built_app=app_new, install_dir=install_dir, build_dir=root / "b1", launch=False)
+                self.assertIn("SUPublicEDKey", str(ctx.exception))
+                self.assertEqual(read_installed_sparkle_config(dest), (key_a, feed_url))
+
+                # 2) Silent SUPublicEDKey rotation without --new-cert must also fail.
+                new_plist = app_new / "Contents" / "Info.plist"
+                ndata = plistlib.loads(new_plist.read_bytes())
+                ndata["SUPublicEDKey"] = key_b
+                ndata["SUFeedURL"] = feed_url
+                new_plist.write_bytes(plistlib.dumps(ndata, fmt=plistlib.FMT_XML))
+                with self.assertRaises(InstallError) as ctx2:
+                    install_dev(cfg, repo, built_app=app_new, install_dir=install_dir, build_dir=root / "b2", launch=False)
+                self.assertIn("SUPublicEDKey changed", str(ctx2.exception))
+                self.assertEqual(read_installed_sparkle_config(dest), (key_a, feed_url))
+
+                # 3) Matching SUPublicEDKey + SUFeedURL installs cleanly and preserves update keys.
+                ndata["SUPublicEDKey"] = key_a
+                new_plist.write_bytes(plistlib.dumps(ndata, fmt=plistlib.FMT_XML))
+                installed = install_dev(cfg, repo, built_app=app_new, install_dir=install_dir, build_dir=root / "b3", launch=False)
+                self.assertEqual(read_installed_sparkle_config(installed), (key_a, feed_url))
+
+                # 4) Explicit allow_disable_updates=True permits installing an unkeyed build intentionally.
+                ndata.pop("SUPublicEDKey", None)
+                ndata.pop("SUFeedURL", None)
+                new_plist.write_bytes(plistlib.dumps(ndata, fmt=plistlib.FMT_XML))
+                installed2 = install_dev(
+                    cfg, repo, built_app=app_new, install_dir=install_dir, build_dir=root / "b4", allow_disable_updates=True, launch=False
+                )
+                self.assertEqual(read_installed_sparkle_config(installed2), (None, None))
+
 
 if __name__ == "__main__":
     unittest.main()

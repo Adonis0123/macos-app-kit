@@ -21,7 +21,7 @@ macOS TCC (`Accessibility`, `Screen Recording`, `Input Monitoring`) binds grants
 ## 3. Transactional `install-dev` & Exit Status `2`
 
 Before stopping any running copy, `macos-dev.py install-dev`:
-1. Verifies the staged bundle is NOT ad-hoc signed and matches the existing installed app's `designated => ...` requirement (`--new-cert` overrides intentionally).
+1. Verifies the staged bundle is NOT ad-hoc signed and matches the existing installed app's `designated => ...` requirement (`--new-cert` overrides intentionally), and preserves Sparkle `SUPublicEDKey`/`SUFeedURL` continuity (`F-22`: auto-inherited before building and refused if stripped unless `--allow-disable-updates` is passed).
 2. Inspects `ps` across ALL bundle executables (`Contents/MacOS/*` and `Contents/Helpers/*`); aborts if another copy outside the install target is running, or if the installed main app does not have `ppid == 1`.
 3. Stages on the target volume (`.<slug>-XXXXXXXX`), stops running bundle processes by PID (`SIGTERM`), swaps atomically, launches via `/usr/bin/open -n -g`, and verifies 2-second survival (automatically restoring the backup on launch failure).
 4. Checks `TCC.db` read-only (`sqlite3 -readonly`) for `auth_value == 2` and `csreq` match:

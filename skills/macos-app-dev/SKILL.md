@@ -22,7 +22,7 @@ Run scripts directly using this skill's directory (`<skill-dir>/scripts/...`). N
 
 1. **Human handoff for keychain & system grants**: Never import `.p12` certificates into the user's login keychain, create/modify Keychain passwords, or grant TCC permissions yourself. Generate scripts/files and pass a one-line Terminal command via `sh <skill-dir>/scripts/handoff.sh`, or pass exit-status-2 `ACTION NEEDED:` lines to the user (`F-03`).
 2. **Never run `install-dev` against `/Applications` during automated tests**: In tests or prototypes, pass `--install-dir <temp-dir> --build-dir <temp-dir> --no-launch`.
-3. **Never change signing certificate silently**: Switching certificates invalidates `Designated Requirement` (`csreq`) in `TCC.db` (`F-03`). Only pass `--new-cert` after explicit user confirmation.
+3. **Never change signing certificate or strip Sparkle updates silently**: Switching certificates invalidates `Designated Requirement` (`csreq`) in `TCC.db` (`F-03`), and omitting `SPARKLE_PUBLIC_KEY` disables in-app updates (`F-22`). `install-dev` auto-inherits installed Sparkle config and blocks silent removal; pass `--new-cert` or `--allow-disable-updates` only after explicit user confirmation.
 4. **CLT & Runtime Invariants (`F-01`, `F-04`, `F-10`, `F-20`, `F-21`)**:
    - Without Xcode, use `SwiftUICore.State` (`ViewState`) and source-compiled `Testing` (no `@State` / `@Test` macro plugins or `XCTest`).
    - Store app secrets in owner-only `0700`/`0600` files (`templates/RuntimeGuards.swift` / `templates/runtime_guards.rs`), never Keychain without a Team ID (`F-04`).

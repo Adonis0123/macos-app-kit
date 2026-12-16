@@ -532,6 +532,8 @@ def build_bundle(
     archs_override: list[str] | None = None,
     require_universal: bool = False,
     bundle_id_override: str | None = None,
+    sparkle_public_key_override: str | None = None,
+    release_repository_override: str | None = None,
 ) -> Path:
     """Compile, assemble, scrub RPATHs/paths, and sign the macOS `.app` bundle."""
     repo_real = repo_root.resolve()
@@ -543,8 +545,12 @@ def build_bundle(
     verify_identity_available(identity)
 
     version, build_num = _resolve_version_and_build(cfg, repo_real, version_override)
-    sparkle_key = resolve_env(cfg, "SPARKLE_PUBLIC_KEY") if cfg["updates"]["enabled"] else None
-    release_repo = resolve_env(cfg, "RELEASE_REPOSITORY")
+    sparkle_key = (
+        (sparkle_public_key_override or resolve_env(cfg, "SPARKLE_PUBLIC_KEY"))
+        if cfg["updates"]["enabled"]
+        else None
+    )
+    release_repo = release_repository_override or resolve_env(cfg, "RELEASE_REPOSITORY") or cfg["app"].get("repository")
     sparkle_key, release_repo = _validate_sparkle_config(cfg, identity, sparkle_key, release_repo)
 
     archs_env = resolve_env(cfg, "ARCHS")

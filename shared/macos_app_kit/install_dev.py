@@ -53,6 +53,55 @@ def _read_bundle_id(app_path: Path) -> str | None:
         return None
 
 
+_GH_FEED_RE = re.compile(r"^https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_][A-Za-z0-9._-]*)/releases/")
+
+
+def read_installed_sparkle_config(app_path: Path) -> tuple[str | None, str | None]:
+    """Read (SUPublicEDKey, SUFeedURL) from an existing .app bundle's Info.plist."""
+    plist_path = app_path / "Contents" / "Info.plist"
+    if app_path.is_symlink() or not plist_path.is_file() or plist_path.is_symlink():
+        return None, None
+    try:
+        data = plistlib.loads(plist_path.read_bytes())
+    except Exception:
+        return None, None
+    key = data.get("SUPublicEDKey")
+    feed = data.get("SUFeedURL")
+    key_s = key.strip() if isinstance(key, str) and key.strip() else None
+    feed_s = feed.strip() if isinstance(feed, str) and feed.strip() else None
+    return key_s, feed_s
+
+
+def extract_github_repository(feed_url: str | None) -> str | None:
+    if not feed_url:
+        return None
+    match = _GH_FEED_RE.match(feed_url.strip())
+    return match.group(1) if match else None
+
+
+def _verify_sparkle_continuity(
+    *,
+    installed_key: str | None,
+    candidate_app: Path,
+    dest: Path,
+    new_cert: bool,
+    allow_disable_updates: bool,
+) -> None:
+    if not installed_key or allow_disable_updates:
+        return
+    built_key, built_feed = read_installed_sparkle_config(candidate_app)
+    if not built_key or not built_feed:
+        raise InstallError(
+            f"Candidate bundle omits Sparkle update config (SUPublicEDKey/SUFeedURL) currently active on {dest}.\n"
+            "Set SPARKLE_PUBLIC_KEY and RELEASE_REPOSITORY (or pass --allow-disable-updates). Nothing was installed."
+        )
+    if built_key != installed_key and not new_cert:
+        raise InstallError(
+            f"SUPublicEDKey changed relative to {dest}. Pass --new-cert only when rotating update keys intentionally. "
+            "Nothing was installed."
+        )
+
+
 def _bundle_executables(cfg: dict[str, Any], bundle_root: Path) -> list[dict[str, str]]:
     """Return every executable descriptor inside the bundle (main, extras, nestedApps)."""
     entries: list[dict[str, str]] = [
@@ -360,6 +409,7 @@ def install_dev(
     install_dir: Path | None = None,
     build_dir: Path | None = None,
     new_cert: bool = False,
+    allow_disable_updates: bool = False,
     launch: bool = True,
 ) -> Path:
     """Install a built .app atomically, preserving Designated Requirement & rolling back on launch failure."""
@@ -393,6 +443,16 @@ def install_dev(
 
     # Check Designated Requirement compatibility BEFORE stopping anything (F-03).
     installed_req: str | None = None
+    installed_sparkle_key: str | None = None
+    if dest.is_dir():
+        installed_sparkle_key, _ = read_installed_sparkle_config(dest)
+        _verify_sparkle_continuity(
+            installed_key=installed_sparkle_key,
+            candidate_app=built_app,
+            dest=dest,
+            new_cert=new_cert,
+            allow_disable_updates=allow_disable_updates,
+        )
     if dest.is_dir() and not new_cert:
         installed_req = designated_requirement(dest)
         if not installed_req:
@@ -451,6 +511,13 @@ def install_dev(
                     "Staged bundle no longer matches the installed app's Designated Requirement "
                     "(source bundle changed during staging). Nothing was installed."
                 )
+        _verify_sparkle_continuity(
+            installed_key=installed_sparkle_key,
+            candidate_app=staged_app,
+            dest=dest,
+            new_cert=new_cert,
+            allow_disable_updates=allow_disable_updates,
+        )
 
         current_procs = _snapshot_bundle_processes(cfg, dest)
         if current_procs != initial_procs:
