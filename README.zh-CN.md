@@ -24,6 +24,34 @@ npx skills add Adonis0123/macos-app-kit
 
 - 如果你的仓库本身已有 `skills/` 目录，`npx skills add` 可能会往里面生成链接；在 `.gitignore` 中加上无尾斜杠的 `skills/macos-app-dev` 和 `skills/macos-app-release` 即可忽略。
 
+## 本地打包与发版关系总览
+
+日常开发和对外发版都从 `bundle` 起步。它把源码编成签好名的 `.app`，再分成「装给自己用」和「封包发给别人」两条路：
+
+```mermaid
+flowchart LR
+    Code["源码改动"] --> Preview["preview（隔离看 UI）"]
+    Code --> Bundle["bundle（本地打包 .app）"]
+    Bundle --> Install["install-dev（装进本机 /Applications）"]
+    Bundle --> Release["package-dmg → prepare-release（备齐 DMG + ZIP + appcast）"]
+    Release --> Publish["人工确认后推 tag 并发布 GitHub Release"]
+```
+
+| 阶段 | 命令 | 产出放哪 | 做什么与影响范围 |
+| --- | --- | --- | --- |
+| 隔离预览 | `macos-dev.py preview` | `build/.preview-cache.noindex/` | 打独立 `.preview` 包看界面和截图。不动本机正式版（`F-07`、`F-20`） |
+| 本地打包 | `macos-dev.py bundle` | `build/app.noindex/<App>.app` | 编译、清本机路径并由内向外签名（`F-06`、`F-09`）。是后续安装和发版的共同上游 |
+| 本机安装 | `macos-dev.py install-dev` | `/Applications/<App>.app` | 默认只编本机架构并原子替换。保留 TCC 隐私权限和 Sparkle 配置（`F-03`、`F-22`） |
+| 发行打包与备料 | `bundle --require-universal` + `macos-release.py` | `build/`（DMG、ZIP、`appcast.xml`、`SHA256SUMS.txt`、Cask） | 编齐全部架构，打给新用户的 `.dmg` 和给老用户更新的 `.zip`（`F-11`）。只写进本机 `build/`，**不自动上传发布** |
+
+发版日志里常见的三件事各自独立，互不替代：
+
+- 代码签名证书：证明应用出自同一开发者，并绑定 TCC 隐私权限（`F-03`）。本机开发与免费社区版共用登录钥匙串里的长期自签证书（`F-02`）；付费轨道换 `Developer ID Application:`。
+- Apple 公证（Notarization）：只用于付费 Developer ID 轨道。社区版跳过公证，体检报告写「未经 Apple 公证」属于正常结果（`F-12`）。
+- Sparkle 更新密钥（Ed25519）：独立给自动更新 ZIP 和 `appcast.xml` 验签（`F-14`）。不依赖 Apple 付费账号，社区版也能跑安全自动更新。
+
+完整双轨图、产物用途与人机停顿点，见 [开发、本地打包与发版全流程](docs/zh-CN/release-lifecycle.md)。
+
 ## 技能分工
 
 | 技能 | 适用阶段 | 核心能力 |
@@ -51,6 +79,7 @@ npx skills add Adonis0123/macos-app-kit
 
 ## 事实依据与参考文档
 
+- 全流程与概念对照：[开发、本地打包与发版全流程](docs/zh-CN/release-lifecycle.md)
 - 每条平台约束均登记在 [docs/facts.md](docs/facts.md)。
 - 技能参考页中文镜像见 [docs/zh-CN/](docs/zh-CN/)。
 - 术语表：[GLOSSARY.md](GLOSSARY.md) · 架构快照：[docs/architecture/2026-12-15-overview.md](docs/architecture/2026-12-15-overview.md)

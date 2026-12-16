@@ -24,6 +24,34 @@ npx skills add Adonis0123/macos-app-kit
 
 - Already have a `skills/` folder in your project? Add `skills/macos-app-dev` and `skills/macos-app-release` (no trailing `/`) to `.gitignore` if `npx skills add` places links there.
 
+## Workflow Overview: Dev, Local Packaging, and Release
+
+Local development and public releases share the same upstream step: `bundle` compiles, scrubs, and signs the `.app`. From there the path splits into installing for yourself vs. packaging for users:
+
+```mermaid
+flowchart LR
+    Code["Source changes"] --> Preview["preview (isolated UI canvas)"]
+    Code --> Bundle["bundle (local .app build)"]
+    Bundle --> Install["install-dev (swap into local /Applications)"]
+    Bundle --> Release["package-dmg → prepare-release (stage DMG + ZIP + appcast)"]
+    Release --> Publish["Human approves tag push and GitHub Release"]
+```
+
+| Stage | Command | Output location | Purpose & side effects |
+| --- | --- | --- | --- |
+| UI preview | `macos-dev.py preview` | `build/.preview-cache.noindex/` | Isolated `.preview` bundle for UI checks and screenshots; never touches the installed app (`F-07`, `F-20`) |
+| Local bundle | `macos-dev.py bundle` | `build/app.noindex/<App>.app` | Compiles, scrubs local paths, and signs inside-out (`F-06`, `F-09`); upstream input for both local install and release |
+| Local install | `macos-dev.py install-dev` | `/Applications/<App>.app` | Defaults to host arch, atomically swaps your local copy, and preserves TCC grants and Sparkle config (`F-03`, `F-22`) |
+| Release prep | `bundle --require-universal` + `macos-release.py` | `build/` (DMG, ZIP, `appcast.xml`, `SHA256SUMS.txt`, Cask) | Builds all configured archs into a `.dmg` for new users and a `.zip` for Sparkle updates (`F-11`); stages locally in `build/` and **never publishes automatically** |
+
+Three mechanisms often mentioned together in release logs are independent:
+
+- Code signing certificate: proves app continuity and anchors macOS TCC permissions (`F-03`). Local dev and free Community Track share one long-lived self-signed cert in the login keychain (`F-02`); the paid track uses `Developer ID Application:`.
+- Apple notarization: cloud scanning and ticket stapling used only on the paid Developer ID Track; Community Track skips it by design, so "unnotarized" is expected (`F-12`).
+- Sparkle Ed25519 keys: independently sign update ZIPs and `appcast.xml` (`F-14`), so Community Track apps still ship verified in-app updates without a paid Apple account.
+
+For the full dual-track diagram, every `build/` artifact's role, and every human-handoff stop point, see [macOS App Development, Local Packaging, and Release Lifecycle](docs/release-lifecycle.md).
+
 ## Skills
 
 | Skill | Scope | Key Capabilities |
@@ -51,6 +79,7 @@ Importing `.p12` certificates into your login keychain, granting TCC permissions
 
 ## References & Verified Facts
 
+- Lifecycle & concept map: [docs/release-lifecycle.md](docs/release-lifecycle.md)
 - Every platform constraint cites an entry in [docs/facts.md](docs/facts.md).
 - Chinese mirrors of skill reference pages live in [docs/zh-CN/](docs/zh-CN/).
 - Terminology: [GLOSSARY.md](GLOSSARY.md) · Architecture snapshot: [docs/architecture/2026-12-15-overview.md](docs/architecture/2026-12-15-overview.md)

@@ -11,7 +11,8 @@ Rules for AI agents and maintainers working on `macos-app-kit`. Terminology is d
 - `schemas/macos-app.v1.schema.json` — JSON Schema for consumer `.agents/macos-app.json` files. A breaking schema change gets a new `v2` file, never an incompatible in-place mutation.
 - `.claude-plugin/marketplace.json` — Claude Code plugin marketplace listing both skills (`"strict": false`). Never add `.claude-plugin/plugin.json`: with `"strict": false` and entry-level `skills`, Claude Code fails to load.
 - `docs/facts.md` — single source of truth for macOS, Apple Security, Sparkle, and Homebrew rules (`F-xx`).
-- `docs/zh-CN/` — Chinese mirror of `skills/*/references/`.
+- `docs/release-lifecycle.md` & `docs/zh-CN/release-lifecycle.md` — bilingual end-to-end overview mapping preview, local bundling, local install, dual-track release packaging, credentials, artifacts, and human handoffs.
+- `docs/zh-CN/` — Chinese mirror of `skills/*/references/` and Chinese guides.
 - `docs/examples/` — validated example configs (`swiftpm-sparkle.macos-app.json`, `rust-multi-binary.macos-app.json`).
 - `tests/` — unit, fault-injection, and policy-matrix tests using `unittest`.
 
