@@ -252,6 +252,7 @@ def render_homebrew_cask(
         .replace("__SHA256__", sha256)
         .replace("__REPOSITORY__", repo)
         .replace("__APP_NAME__", app_name)
+        .replace("__BUNDLE_ID__", cfg["app"]["bundleId"])
         .replace("__DESC__", cask_cfg["desc"])
         .replace("__HOMEPAGE__", cask_cfg["homepage"])
         .replace("__DEPENDS_ON_MACOS__", cask_cfg["dependsOnMacOS"])

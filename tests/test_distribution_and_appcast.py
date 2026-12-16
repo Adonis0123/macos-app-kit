@@ -598,6 +598,8 @@ console.log("GUIDE_JS_RACE_AND_ERROR_OK");
             })
             cask_rb = render_homebrew_cask(custom_cfg, repo, dmg_path=old_dmg, templates_dir=RELEASE_TEMPLATES, notarized=False)
             self.assertIn('url "https://updates.example.com/example-owner/relstub/feed.xml"', cask_rb)
+            self.assertIn('uninstall quit: "io.example.relstub"', cask_rb)
+            self.assertNotIn("__BUNDLE_ID__", cask_rb)
 
     def test_verify_update_swift_curve25519(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
