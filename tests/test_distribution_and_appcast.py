@@ -510,6 +510,13 @@ class TestDistributionAndAppcast(unittest.TestCase):
             sums_text = (out_build / "SHA256SUMS.txt").read_text(encoding="utf-8")
             self.assertIn(f"{verified_zip_sha}  RelStub-1.0.0.zip", sums_text)
             self.assertEqual(old_zip.read_bytes(), verified_zip_bytes)
+            prov = json.loads((out_build / ".release-staging.json").read_text(encoding="utf-8"))
+            self.assertEqual(prov["tag"], "v1.0.0")
+            self.assertEqual(prov["repository"], "example-owner/relstub")
+            self.assertFalse(prov["githubChecksPassed"])
+            self.assertEqual(prov["artifacts"]["RelStub-1.0.0.zip"], verified_zip_sha)
+            self.assertIn("SHA256SUMS.txt", prov["artifacts"])
+            self.assertIn("release-notes.md", prov["artifacts"])
 
             # 8. Upgraded free Community guide & release notes: offline verifier async race, mode switch, quoting, includeOfflineGuide
             guide_html = root / "Help.html"

@@ -130,7 +130,8 @@ def main() -> int:
             return _cmd_diagnose(repo, cfg_path)
 
         cfg, _ = load_config(repo, cfg_path)
-        build_dir = Path(args.build_dir).resolve() if getattr(args, "build_dir", None) else (repo / "build")
+        # Preserve raw leaf symlinks for downstream symlink validation while anchoring relative paths to caller cwd.
+        build_dir = Path(os.path.abspath(args.build_dir)) if getattr(args, "build_dir", None) else (repo / "build")
 
         if args.command == "package-dmg":
             dmg_out, zip_out = package_dmg_and_zip(cfg, repo, templates_dir=templates_dir, build_dir=build_dir)
@@ -220,9 +221,9 @@ def main() -> int:
                         print(f"Include the signed update patch in the release: {line.split('  ', 1)[1]}")
             return 0
         if args.command == "publish-community":
-            # Resolve caller-supplied relative paths before any downstream repo-scoped operations.
-            notes_file = Path(args.notes_file).resolve()
-            extra_assets = [Path(p).resolve() for p in args.extra_asset]
+            # Anchor caller-supplied relative paths without dereferencing leaf symlinks before validation.
+            notes_file = Path(os.path.abspath(args.notes_file))
+            extra_assets = [Path(os.path.abspath(p)) for p in args.extra_asset]
             summary = publish_community_release(
                 cfg,
                 repo,

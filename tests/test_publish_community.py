@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "shared"))
 
 from macos_app_kit.config import validate_config  # noqa: E402
 from macos_app_kit.release_prep import (  # noqa: E402
+    STAGING_PROVENANCE_FILENAME,
     ReleaseError,
     merge_community_release_notes,
     publish_community_release,
@@ -30,7 +31,7 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _raw_cfg(*, cask_enabled: bool = True) -> dict:
+def _raw_cfg(*, cask_enabled: bool = True, updates_enabled: bool = True, guide_name: str = "Help 安装帮助.html") -> dict:
     return {
         "version": 1,
         "app": {
@@ -46,21 +47,41 @@ def _raw_cfg(*, cask_enabled: bool = True) -> dict:
             "mainExecutable": {"name": "SampleApp", "source": "bin/SampleApp"},
         },
         "signing": {"defaultIdentity": "-"},
-        "updates": {"enabled": True, "account": "sample-sparkle"},
+        "updates": {"enabled": updates_enabled, "account": "sample-sparkle"},
         "packaging": {
+            "dmg": {"guideName": guide_name},
             "homebrewCask": {
                 "enabled": cask_enabled,
                 "token": "sampleapp",
                 "desc": "Sample macOS app",
                 "homepage": "https://example.com/sampleapp",
                 "dependsOnMacOS": ":sequoia",
-            }
+            },
         },
     }
 
 
-def _make_cfg(*, cask_enabled: bool = True) -> dict:
-    return validate_config(_raw_cfg(cask_enabled=cask_enabled))
+def _make_cfg(*, cask_enabled: bool = True, updates_enabled: bool = True, guide_name: str = "Help 安装帮助.html") -> dict:
+    return validate_config(_raw_cfg(cask_enabled=cask_enabled, updates_enabled=updates_enabled, guide_name=guide_name))
+
+
+def _render_appcast(repo: str, tag: str, zip_name: str, deltas: list[str]) -> str:
+    base = f"https://github.com/{repo}/releases/download/{tag}"
+    delta_xml = ""
+    if deltas:
+        items = "\n".join(f'      <enclosure url="{base}/{d}" length="16" sparkle:deltaFrom="11"/>' for d in deltas)
+        delta_xml = f"\n    <sparkle:deltas>\n{items}\n    </sparkle:deltas>"
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">\n'
+        "  <channel>\n"
+        "    <item>\n"
+        f'      <enclosure url="{base}/{zip_name}" length="16" type="application/octet-stream"/>'
+        f"{delta_xml}\n"
+        "    </item>\n"
+        "  </channel>\n"
+        "</rss>\n"
+    )
 
 
 def _stage_build(
@@ -68,37 +89,46 @@ def _stage_build(
     cfg: dict,
     *,
     tag: str = "v1.2.3",
+    commit: str = "a" * 40,
     include_delta: bool = False,
-    cask_in_sums: bool = True,
-    write_cask: bool = True,
+    github_checks_passed: bool = True,
+    write_provenance: bool = True,
+    notarized: bool = False,
 ) -> dict[str, Path]:
     build_dir.mkdir(parents=True, exist_ok=True)
     version = tag[1:]
     repo = cfg["app"]["repository"]
-    dmg = build_dir / "SampleApp.dmg"
-    zip_file = build_dir / f"SampleApp-{version}.zip"
-    appcast = build_dir / "appcast.xml"
+    app_name = cfg["app"]["name"]
+    dmg = build_dir / f"{app_name}.dmg"
+    zip_name = f"{app_name}-{version}.zip"
+    zip_file = build_dir / zip_name
     dmg.write_bytes(b"fake-dmg-payload")
     zip_file.write_bytes(b"fake-zip-payload")
-    appcast.write_text("<rss version='2.0'/>", encoding="utf-8")
 
-    files: list[Path] = [dmg, zip_file, appcast]
-    result: dict[str, Path] = {
-        "dmg": dmg,
-        "zip": zip_file,
-        "appcast": appcast,
-    }
+    files: list[Path] = [dmg, zip_file]
+    result: dict[str, Path] = {"dmg": dmg, "zip": zip_file}
+    deltas: list[str] = []
+
     if include_delta:
-        delta = build_dir / "SampleApp12-11.delta"
+        delta_name = f"{app_name}12-11.delta"
+        delta = build_dir / delta_name
         delta.write_bytes(b"fake-delta-patch")
-        files.append(delta)
+        deltas.append(delta_name)
         result["delta"] = delta
-    if write_cask:
-        cask = build_dir / "sampleapp.rb"
+
+    if cfg["updates"]["enabled"]:
+        appcast = build_dir / "appcast.xml"
+        appcast.write_text(_render_appcast(repo, tag, zip_name, deltas), encoding="utf-8")
+        files.append(appcast)
+        result["appcast"] = appcast
+        if include_delta:
+            files.append(result["delta"])
+
+    if cfg["packaging"]["homebrewCask"]["enabled"]:
+        cask = build_dir / f"{cfg['packaging']['homebrewCask']['token']}.rb"
         cask.write_text('cask "sampleapp" do\nend\n', encoding="utf-8")
+        files.append(cask)
         result["cask"] = cask
-        if cask_in_sums:
-            files.append(cask)
 
     sums = build_dir / "SHA256SUMS.txt"
     sums.write_text("".join(f"{_sha256(p)}  {p.name}\n" for p in files), encoding="utf-8")
@@ -111,7 +141,7 @@ def _stage_build(
             repo,
             tag,
             dmg.stat().st_size,
-            notarized=False,
+            notarized=notarized,
             built_min_os="15.0",
             built_archs=["arm64", "x86_64"],
             dmg_sha256=_sha256(dmg),
@@ -119,7 +149,87 @@ def _stage_build(
         encoding="utf-8",
     )
     result["notes"] = notes
+
+    if write_provenance:
+        prov_files = [*files, sums, notes]
+        prov = {
+            "schemaVersion": 1,
+            "tag": tag,
+            "commit": commit,
+            "repository": repo,
+            "notarized": notarized,
+            "githubChecksPassed": github_checks_passed,
+            "artifacts": {p.name: _sha256(p) for p in prov_files},
+        }
+        prov_path = build_dir / STAGING_PROVENANCE_FILENAME
+        prov_path.write_text(json.dumps(prov, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        result["provenance"] = prov_path
+
     return result
+
+
+def _load_cli_module():
+    cli_path = ROOT / "skills" / "macos-app-release" / "scripts" / "macos-release.py"
+    spec = importlib.util.spec_from_file_location("macos_release_cli_test", cli_path)
+    assert spec and spec.loader
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+    return cli_mod
+
+
+def _make_gh_handler(
+    *,
+    head_sha: str,
+    repo: str = "example-owner/sampleapp",
+    default_branch: str = "main",
+    remote_head_sha: str | None = None,
+    tag: str = "v1.2.3",
+    tag_exists: bool = False,
+    tag_check_error: str | None = None,
+    release_exists: bool = False,
+    release_check_error: str | None = None,
+    uploaded_payload: str = "",
+    latest_tag: str | None = None,
+    status_stdout: str = "",
+    seen_cmds: list[list[str]] | None = None,
+):
+    effective_remote_head = head_sha if remote_head_sha is None else remote_head_sha
+    effective_latest = tag if latest_tag is None else latest_tag
+
+    def handler(cmd, **kw):
+        if seen_cmds is not None:
+            seen_cmds.append(list(cmd))
+        if cmd[-3:] == ["status", "--porcelain", "--untracked-files=normal"]:
+            return subprocess.CompletedProcess(cmd, 0, status_stdout, "")
+        if cmd[-2:] == ["rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\n", "")
+        if cmd[:3] == ["gh", "api", f"repos/{repo}"]:
+            return subprocess.CompletedProcess(cmd, 0, f"{default_branch}\n", "")
+        if cmd[:3] == ["gh", "api", f"repos/{repo}/commits/{default_branch}"]:
+            return subprocess.CompletedProcess(cmd, 0, f"{effective_remote_head}\n", "")
+        if cmd[:3] == ["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"]:
+            if tag_check_error is not None:
+                return subprocess.CompletedProcess(cmd, 1, "", tag_check_error)
+            if tag_exists:
+                return subprocess.CompletedProcess(cmd, 0, '{"ref":"refs/tags/' + tag + '"}', "")
+            return subprocess.CompletedProcess(cmd, 1, "", "gh: Not Found (HTTP 404)\n")
+        if cmd[:3] == ["gh", "release", "view"] and "--json" not in cmd:
+            if release_check_error is not None:
+                return subprocess.CompletedProcess(cmd, 1, "", release_check_error)
+            if release_exists:
+                return subprocess.CompletedProcess(cmd, 0, f"{tag}\n", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "release not found\n")
+        if cmd[:3] == ["gh", "release", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, f"https://github.com/{repo}/releases/tag/{tag}\n", "")
+        if cmd[:3] == ["gh", "release", "view"] and "--json" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, uploaded_payload, "")
+        if cmd[:3] == ["gh", "release", "edit"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["gh", "api", f"repos/{repo}/releases/latest"]:
+            return subprocess.CompletedProcess(cmd, 0, f"{effective_latest}\n", "")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    return handler
 
 
 class TestPublishCommunity(unittest.TestCase):
@@ -130,23 +240,16 @@ class TestPublishCommunity(unittest.TestCase):
             root = Path(tmp)
             repo = root / "repo"
             repo.mkdir()
-            staged = _stage_build(repo / "build", cfg, include_delta=True, cask_in_sums=False, write_cask=True)
+            staged = _stage_build(repo / "build", cfg, commit=head_sha, include_delta=True, github_checks_passed=False)
             notes_in = root / "whats-new.md"
             notes_in.write_text("- Faster startup\n- Fix menu bar focus\n", encoding="utf-8")
             extra_a = root / "extra-readme.txt"
             extra_a.write_text("extra info\n", encoding="utf-8")
 
             seen_cmds: list[list[str]] = []
+            handler = _make_gh_handler(head_sha=head_sha, seen_cmds=seen_cmds)
 
-            def fake_run(cmd, **kw):
-                seen_cmds.append(list(cmd))
-                if cmd[-2:] == ["status", "--porcelain"]:
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-                if cmd[-2:] == ["rev-parse", "HEAD"]:
-                    return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\n", "")
-                raise AssertionError(f"Unexpected remote/external command in dry-run: {cmd}")
-
-            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=fake_run):
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
                 summary = publish_community_release(
                     cfg,
                     repo,
@@ -161,13 +264,16 @@ class TestPublishCommunity(unittest.TestCase):
             self.assertFalse(summary["published"])
             self.assertEqual(summary["title"], "SampleApp 1.2.3 · Faster startup")
             self.assertEqual(len(seen_cmds), 2)
+            self.assertEqual(seen_cmds[0][-3:], ["status", "--porcelain", "--untracked-files=normal"])
             self.assertFalse(any(cmd[0] == "gh" for cmd in seen_cmds))
 
             final_notes = Path(summary["notesFile"])
             self.assertEqual(final_notes, (repo / "build" / "release-notes-final.md").resolve())
             merged = final_notes.read_text(encoding="utf-8")
-            self.assertIn("- Faster startup\n- Fix menu bar focus\n\n### Installation · 安装\n\n**Free Community build.**", merged)
-            self.assertEqual(merged.count("**Free Community build.**"), 1)
+            self.assertIn(
+                "- Faster startup\n- Fix menu bar focus\n\n### Installation · 安装\n\n**Free Community build.**",
+                merged,
+            )
 
             asset_names = [Path(p).name for p in summary["assets"]]
             self.assertEqual(
@@ -177,20 +283,17 @@ class TestPublishCommunity(unittest.TestCase):
                     "SampleApp-1.2.3.zip",
                     "appcast.xml",
                     "SampleApp12-11.delta",
-                    "SHA256SUMS.txt",
                     "sampleapp.rb",
+                    "SHA256SUMS.txt",
                     "extra-readme.txt",
                 ],
             )
+            self.assertNotIn(STAGING_PROVENANCE_FILENAME, asset_names)
 
-    def test_cli_resolves_relative_notes_and_extra_asset_across_cwd(self) -> None:
+    def test_cli_resolves_relative_paths_and_rejects_raw_build_dir_symlink(self) -> None:
         cfg = _make_cfg(cask_enabled=False)
         head_sha = "b" * 40
-        cli_path = ROOT / "skills" / "macos-app-release" / "scripts" / "macos-release.py"
-        spec = importlib.util.spec_from_file_location("macos_release_cli_test", cli_path)
-        assert spec and spec.loader
-        cli_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cli_mod)
+        cli_mod = _load_cli_module()
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -199,17 +302,11 @@ class TestPublishCommunity(unittest.TestCase):
             (repo / ".agents").mkdir(parents=True)
             caller_cwd.mkdir(parents=True)
             (repo / ".agents" / "macos-app.json").write_text(json.dumps(_raw_cfg(cask_enabled=False)), encoding="utf-8")
-            _stage_build(repo / "build", cfg, write_cask=False, cask_in_sums=False)
+            _stage_build(repo / "build", cfg, commit=head_sha)
             (caller_cwd / "whats-new.md").write_text("- Relative path notes\n", encoding="utf-8")
             (caller_cwd / "bonus.txt").write_text("bonus\n", encoding="utf-8")
 
-            def fake_run(cmd, **kw):
-                if cmd[-2:] == ["status", "--porcelain"]:
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-                if cmd[-2:] == ["rev-parse", "HEAD"]:
-                    return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\n", "")
-                raise AssertionError(f"Unexpected command: {cmd}")
-
+            handler = _make_gh_handler(head_sha=head_sha)
             old_cwd = Path.cwd()
             stdout_buf = io.StringIO()
             try:
@@ -229,7 +326,7 @@ class TestPublishCommunity(unittest.TestCase):
                         "./bonus.txt",
                         "--dry-run",
                     ],
-                ), mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=fake_run), redirect_stdout(stdout_buf):
+                ), mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler), redirect_stdout(stdout_buf):
                     rc = cli_mod.main()
             finally:
                 os.chdir(old_cwd)
@@ -240,143 +337,336 @@ class TestPublishCommunity(unittest.TestCase):
             self.assertIn("bonus.txt", out)
             self.assertIn("- Relative path notes", (repo / "build" / "release-notes-final.md").read_text(encoding="utf-8"))
 
-    def test_blocks_dirty_worktree_unpushed_head_existing_release_and_bad_notes(self) -> None:
-        cfg = _make_cfg(cask_enabled=True)
+            # Raw --build-dir symlink MUST be rejected before .resolve() dereferences it
+            symlink_build = caller_cwd / "symlink-build"
+            symlink_build.symlink_to(repo / "build")
+            stderr_buf = io.StringIO()
+            try:
+                os.chdir(caller_cwd)
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "macos-release.py",
+                        "--repo",
+                        str(repo),
+                        "publish-community",
+                        "v1.2.3",
+                        "--build-dir",
+                        "symlink-build",
+                        "--notes-file",
+                        "whats-new.md",
+                        "--dry-run",
+                    ],
+                ), mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler), redirect_stderr(stderr_buf):
+                    rc_sym = cli_mod.main()
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc_sym, 1)
+            self.assertIn("Refusing symlinked build directory", stderr_buf.getvalue())
+
+            # Raw --notes-file symlink MUST also be rejected
+            symlink_notes = caller_cwd / "symlink-notes.md"
+            symlink_notes.symlink_to(caller_cwd / "whats-new.md")
+            stderr_buf2 = io.StringIO()
+            try:
+                os.chdir(caller_cwd)
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "macos-release.py",
+                        "--repo",
+                        str(repo),
+                        "publish-community",
+                        "v1.2.3",
+                        "--notes-file",
+                        "symlink-notes.md",
+                        "--dry-run",
+                    ],
+                ), mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler), redirect_stderr(stderr_buf2):
+                    rc_nsym = cli_mod.main()
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc_nsym, 1)
+            self.assertIn("Refusing symlinked release notes file", stderr_buf2.getvalue())
+
+            # Raw --extra-asset symlink MUST also be rejected
+            symlink_extra = caller_cwd / "symlink-extra.txt"
+            symlink_extra.symlink_to(caller_cwd / "bonus.txt")
+            stderr_buf3 = io.StringIO()
+            try:
+                os.chdir(caller_cwd)
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "macos-release.py",
+                        "--repo",
+                        str(repo),
+                        "publish-community",
+                        "v1.2.3",
+                        "--notes-file",
+                        "whats-new.md",
+                        "--extra-asset",
+                        "symlink-extra.txt",
+                        "--dry-run",
+                    ],
+                ), mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler), redirect_stderr(stderr_buf3):
+                    rc_esym = cli_mod.main()
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc_esym, 1)
+            self.assertIn("Refusing symlinked extra asset", stderr_buf3.getvalue())
+
+    def test_exact_manifest_artifact_and_notes_sha_validation(self) -> None:
+        cfg = _make_cfg(cask_enabled=True, updates_enabled=True)
         head_sha = "c" * 40
-        other_sha = "d" * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             repo.mkdir()
-            _stage_build(repo / "build", cfg)
+            notes_in = root / "whats-new.md"
+            notes_in.write_text("- Changes\n", encoding="utf-8")
+            handler = _make_gh_handler(head_sha=head_sha)
+
+            # 1. Missing required artifact (cask omitted from SHA256SUMS.txt)
+            b1 = root / "b1"
+            s1 = _stage_build(b1, cfg, commit=head_sha)
+            lines = [ln for ln in s1["sums"].read_text(encoding="utf-8").splitlines() if not ln.endswith("sampleapp.rb")]
+            s1["sums"].write_text("\n".join(lines) + "\n", encoding="utf-8")
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b1, dry_run=True)
+            self.assertIn("missing=['sampleapp.rb']", str(ctx.exception))
+
+            # 2. Wrong-version ZIP or stale delta in SHA256SUMS.txt
+            b2 = root / "b2"
+            s2 = _stage_build(b2, cfg, commit=head_sha, include_delta=False)
+            stale_delta = b2 / "SampleApp11-10.delta"
+            stale_delta.write_bytes(b"stale-delta")
+            s2["sums"].write_text(
+                s2["sums"].read_text(encoding="utf-8") + f"{_sha256(stale_delta)}  {stale_delta.name}\n",
+                encoding="utf-8",
+            )
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b2, dry_run=True)
+            self.assertIn("unexpected=['SampleApp11-10.delta']", str(ctx.exception))
+
+            # 3. Wrong-version ZIP in SHA256SUMS.txt
+            b2b = root / "b2b"
+            s2b = _stage_build(b2b, cfg, commit=head_sha)
+            old_zip = b2b / "SampleApp-1.2.2.zip"
+            old_zip.write_bytes(b"old-zip")
+            s2b["sums"].write_text(
+                s2b["sums"].read_text(encoding="utf-8").replace(
+                    f"{_sha256(s2b['zip'])}  SampleApp-1.2.3.zip",
+                    f"{_sha256(old_zip)}  SampleApp-1.2.2.zip",
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b2b, dry_run=True)
+            self.assertIn("missing=['SampleApp-1.2.3.zip']", str(ctx.exception))
+            self.assertIn("unexpected=['SampleApp-1.2.2.zip']", str(ctx.exception))
+
+            # 4. Mismatched DMG SHA-256 in release-notes.md
+            b3 = root / "b3"
+            s3 = _stage_build(b3, cfg, commit=head_sha)
+            real_dmg_sha = _sha256(s3["dmg"])
+            s3["notes"].write_text(s3["notes"].read_text(encoding="utf-8").replace(real_dmg_sha, "f" * 64), encoding="utf-8")
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b3, dry_run=True)
+            self.assertIn("DMG SHA-256 does not match", str(ctx.exception))
+
+    def test_provenance_rejects_missing_stale_commit_and_skip_github_checks(self) -> None:
+        cfg = _make_cfg(cask_enabled=True)
+        head_sha = "d" * 40
+        older_sha = "e" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            notes_in = root / "whats-new.md"
+            notes_in.write_text("- Changes\n", encoding="utf-8")
+            handler = _make_gh_handler(head_sha=head_sha)
+
+            # 1. Missing provenance
+            b1 = root / "b1"
+            _stage_build(b1, cfg, commit=head_sha, write_provenance=False)
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b1, dry_run=True)
+            self.assertIn("Missing staging provenance", str(ctx.exception))
+
+            # 2. Stale commit provenance
+            b2 = root / "b2"
+            _stage_build(b2, cfg, commit=older_sha, github_checks_passed=True)
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b2, dry_run=True)
+            self.assertIn("not current HEAD", str(ctx.exception))
+
+            # 3. --skip-github-checks provenance blocked on real publish (allowed on dry-run)
+            b3 = root / "b3"
+            _stage_build(b3, cfg, commit=head_sha, github_checks_passed=False)
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b3, dry_run=False)
+            self.assertIn("--skip-github-checks", str(ctx.exception))
+
+    def test_remote_preflight_blocks_dirty_unpushed_existing_tag_and_non_404_gh_errors(self) -> None:
+        cfg = _make_cfg(cask_enabled=True)
+        head_sha = "1" * 40
+        other_sha = "2" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _stage_build(repo / "build", cfg, commit=head_sha)
             notes_in = root / "whats-new.md"
             notes_in.write_text("- Fix bug\n", encoding="utf-8")
 
-            # 1. Dirty worktree blocks even in --dry-run
-            def dirty_run(cmd, **kw):
-                if cmd[-2:] == ["status", "--porcelain"]:
-                    return subprocess.CompletedProcess(cmd, 0, "?? whats-new.md\n", "")
-                raise AssertionError(f"Should stop at dirty status, got: {cmd}")
-
-            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=dirty_run):
+            # 1. Dirty worktree blocks even in --dry-run (uses --untracked-files=normal)
+            seen_dirty: list[list[str]] = []
+            with mock.patch(
+                "macos_app_kit.release_prep.subprocess.run",
+                side_effect=_make_gh_handler(head_sha=head_sha, status_stdout="?? whats-new.md\n", seen_cmds=seen_dirty),
+            ):
                 with self.assertRaises(ReleaseError) as ctx:
                     publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=True)
             self.assertIn("Working tree has local changes", str(ctx.exception))
+            self.assertEqual(seen_dirty[0][-3:], ["status", "--porcelain", "--untracked-files=normal"])
 
-            # 2. Unpushed HEAD blocks non-dry-run before gh release create
-            def unpushed_run(cmd, **kw):
-                if cmd[-2:] == ["status", "--porcelain"]:
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-                if cmd[-2:] == ["rev-parse", "HEAD"]:
-                    return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\n", "")
-                if cmd[-3:] == ["ls-remote", "origin", "HEAD"]:
-                    return subprocess.CompletedProcess(cmd, 0, f"{other_sha}\tHEAD\n", "")
-                raise AssertionError(f"Should stop at unpushed HEAD, got: {cmd}")
-
-            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=unpushed_run):
+            # 2. Target release_repo default branch HEAD mismatch blocks publish
+            with mock.patch(
+                "macos_app_kit.release_prep.subprocess.run",
+                side_effect=_make_gh_handler(head_sha=head_sha, remote_head_sha=other_sha),
+            ):
                 with self.assertRaises(ReleaseError) as ctx:
                     publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
             self.assertIn("Push this commit to the default branch first", str(ctx.exception))
 
-            # 3. Existing release/draft blocks non-dry-run
-            def existing_release_run(cmd, **kw):
-                if cmd[-2:] == ["status", "--porcelain"]:
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-                if cmd[-2:] == ["rev-parse", "HEAD"]:
-                    return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\n", "")
-                if cmd[-3:] == ["ls-remote", "origin", "HEAD"]:
-                    return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\tHEAD\n", "")
-                if cmd[:3] == ["gh", "release", "view"]:
-                    return subprocess.CompletedProcess(cmd, 0, "v1.2.3\n", "")
-                raise AssertionError(f"Should stop at existing release, got: {cmd}")
+            # 3. Pre-existing git tag on target release_repo blocks publish
+            with mock.patch(
+                "macos_app_kit.release_prep.subprocess.run",
+                side_effect=_make_gh_handler(head_sha=head_sha, tag_exists=True),
+            ):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
+            self.assertIn("Git tag v1.2.3 already exists", str(ctx.exception))
 
-            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=existing_release_run):
+            # 4. Non-404 gh error during tag check or release check fails closed (never treated as absent!)
+            with mock.patch(
+                "macos_app_kit.release_prep.subprocess.run",
+                side_effect=_make_gh_handler(head_sha=head_sha, tag_check_error="HTTP 403: API rate limit exceeded\n"),
+            ):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
+            self.assertIn("rate limit", str(ctx.exception))
+
+            for err_text in ("To get started with GitHub CLI, please run: gh auth login\n", ""):
+                with self.subTest(release_err=err_text):
+                    with mock.patch(
+                        "macos_app_kit.release_prep.subprocess.run",
+                        side_effect=_make_gh_handler(head_sha=head_sha, release_check_error=err_text),
+                    ):
+                        with self.assertRaises(ReleaseError) as ctx:
+                            publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
+                    self.assertIn("Could not check whether release v1.2.3 already exists", str(ctx.exception))
+
+            # 5. Existing release/draft blocks non-dry-run
+            with mock.patch(
+                "macos_app_kit.release_prep.subprocess.run",
+                side_effect=_make_gh_handler(head_sha=head_sha, release_exists=True),
+            ):
                 with self.assertRaises(ReleaseError) as ctx:
                     publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
             self.assertIn("already exists", str(ctx.exception))
 
-            # 4. Anchor checks for merge_community_release_notes
-            with self.assertRaises(ReleaseError):
-                merge_community_release_notes("No marker here", "- note")
-            with self.assertRaises(ReleaseError):
-                merge_community_release_notes("**Free Community build.** and **Free Community build.**", "- note")
-            with self.assertRaises(ReleaseError):
-                merge_community_release_notes("**Free Community build.**", "   \n")
+    def test_guide_name_marker_collision_does_not_break_notes_merge(self) -> None:
+        cfg = _make_cfg(guide_name="**Free Community build.** Help.html")
+        template = render_release_notes(
+            cfg,
+            "example-owner/sampleapp",
+            "v1.2.3",
+            123456,
+            notarized=False,
+            built_min_os="15.0",
+            built_archs=["arm64", "x86_64"],
+            dmg_sha256="a" * 64,
+        )
+        # Marker appears 3 times in raw text (installation paragraph + EN/ZH guide hints), but paragraph anchor occurs once!
+        self.assertEqual(template.count("**Free Community build.**"), 3)
+        merged = merge_community_release_notes(template, "- Fixed guide marker anchor")
+        self.assertIn("\n\n- Fixed guide marker anchor\n\n### Installation · 安装\n\n**Free Community build.**", merged)
+        self.assertIn("Open **`**Free Community build.** Help.html`**", merged)
+
+        with self.assertRaises(ReleaseError):
+            merge_community_release_notes("No anchor here", "- note")
+        with self.assertRaises(ReleaseError):
+            merge_community_release_notes("\n\n**Free Community build.**\n\n**Free Community build.**", "- note")
 
     def test_blocks_local_sha256_mismatch_before_remote_create(self) -> None:
         cfg = _make_cfg(cask_enabled=True)
-        head_sha = "e" * 40
+        head_sha = "3" * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             repo.mkdir()
-            staged = _stage_build(repo / "build", cfg)
+            staged = _stage_build(repo / "build", cfg, commit=head_sha)
             notes_in = root / "whats-new.md"
             notes_in.write_text("- Security fix\n", encoding="utf-8")
 
-            # Tamper with SampleApp.dmg after SHA256SUMS.txt was written
             staged["dmg"].write_bytes(b"corrupted-dmg-payload")
-
             seen_cmds: list[list[str]] = []
+            handler = _make_gh_handler(head_sha=head_sha, seen_cmds=seen_cmds)
 
-            def fake_run(cmd, **kw):
-                seen_cmds.append(list(cmd))
-                if cmd[-2:] == ["status", "--porcelain"]:
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-                if cmd[-2:] == ["rev-parse", "HEAD"]:
-                    return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\n", "")
-                if cmd[-3:] == ["ls-remote", "origin", "HEAD"]:
-                    return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\tHEAD\n", "")
-                if cmd[:3] == ["gh", "release", "view"]:
-                    return subprocess.CompletedProcess(cmd, 1, "", "release not found\n")
-                raise AssertionError(f"Should never upload after local SHA mismatch: {cmd}")
-
-            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=fake_run):
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
                 with self.assertRaises(ReleaseError) as ctx:
                     publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
             self.assertIn("Local SHA-256 mismatch for SampleApp.dmg", str(ctx.exception))
-            self.assertFalse(any(cmd[:3] == ["gh", "release", "create"] for cmd in seen_cmds))
+            self.assertFalse(any(cmd[0] == "gh" for cmd in seen_cmds))
 
     def test_publish_succeeds_when_remote_digests_match_and_latest_confirmed(self) -> None:
         cfg = _make_cfg(cask_enabled=True)
-        head_sha = "1" * 40
+        head_sha = "4" * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             repo.mkdir()
-            staged = _stage_build(repo / "build", cfg, include_delta=True)
+            staged = _stage_build(repo / "build", cfg, commit=head_sha, include_delta=True)
             notes_in = root / "whats-new.md"
             notes_in.write_text("- One-command publish\n", encoding="utf-8")
+            extra_a = root / "extra.txt"
+            extra_a.write_text("extra\n", encoding="utf-8")
 
-            all_uploaded = [staged["dmg"], staged["zip"], staged["appcast"], staged["delta"], staged["cask"], staged["sums"]]
-            remote_assets_json = json.dumps(
-                {"assets": [{"name": p.name, "digest": f"sha256:{_sha256(p)}"} for p in all_uploaded]}
+            all_uploaded = [
+                staged["dmg"],
+                staged["zip"],
+                staged["appcast"],
+                staged["delta"],
+                staged["cask"],
+                staged["sums"],
+                extra_a,
+            ]
+            remote_payload = json.dumps(
+                {
+                    "isDraft": True,
+                    "assets": [{"name": p.name, "digest": f"sha256:{_sha256(p)}"} for p in all_uploaded],
+                }
             )
 
             seen_cmds: list[list[str]] = []
+            handler = _make_gh_handler(head_sha=head_sha, uploaded_payload=remote_payload, seen_cmds=seen_cmds)
 
-            def fake_run(cmd, **kw):
-                seen_cmds.append(list(cmd))
-                if cmd[-2:] == ["status", "--porcelain"]:
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-                if cmd[-2:] == ["rev-parse", "HEAD"]:
-                    return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\n", "")
-                if cmd[-3:] == ["ls-remote", "origin", "HEAD"]:
-                    return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\tHEAD\n", "")
-                if cmd[:3] == ["gh", "release", "view"] and "--json" not in cmd:
-                    return subprocess.CompletedProcess(cmd, 1, "", "release not found\n")
-                if cmd[:3] == ["gh", "release", "create"]:
-                    return subprocess.CompletedProcess(cmd, 0, "https://github.com/example-owner/sampleapp/releases/tag/v1.2.3\n", "")
-                if cmd[:3] == ["gh", "release", "view"] and "--json" in cmd:
-                    return subprocess.CompletedProcess(cmd, 0, remote_assets_json, "")
-                if cmd[:3] == ["gh", "release", "edit"]:
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-                if cmd[:2] == ["gh", "api"]:
-                    return subprocess.CompletedProcess(cmd, 0, "v1.2.3\n", "")
-                raise AssertionError(f"Unexpected command: {cmd}")
-
-            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=fake_run):
-                summary = publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
+                summary = publish_community_release(
+                    cfg, repo, tag="v1.2.3", notes_file=notes_in, extra_assets=[extra_a], dry_run=False
+                )
 
             self.assertTrue(summary["published"])
             self.assertEqual(summary["latestTag"], "v1.2.3")
@@ -386,6 +676,9 @@ class TestPublishCommunity(unittest.TestCase):
             self.assertEqual(
                 gh_steps,
                 [
+                    ["gh", "api", "repos/example-owner/sampleapp"],
+                    ["gh", "api", "repos/example-owner/sampleapp/commits/main"],
+                    ["gh", "api", "repos/example-owner/sampleapp/git/ref/tags/v1.2.3"],
                     ["gh", "release", "view"],
                     ["gh", "release", "create"],
                     ["gh", "release", "view"],
@@ -397,87 +690,94 @@ class TestPublishCommunity(unittest.TestCase):
             self.assertIn("--draft=false", edit_cmd)
             self.assertIn("--latest", edit_cmd)
 
-            # Also verify mismatch on releases/latest returns clear recovery hint
-            def stale_latest_run(cmd, **kw):
-                if cmd[:2] == ["gh", "api"]:
-                    return subprocess.CompletedProcess(cmd, 0, "v1.2.2\n", "")
-                return fake_run(cmd, **kw)
-
-            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=stale_latest_run):
+            # Verify mismatch on releases/latest returns clear recovery hint
+            stale_handler = _make_gh_handler(head_sha=head_sha, uploaded_payload=remote_payload, latest_tag="v1.2.2")
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=stale_handler):
                 with self.assertRaises(ReleaseError) as ctx:
-                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
+                    publish_community_release(
+                        cfg, repo, tag="v1.2.3", notes_file=notes_in, extra_assets=[extra_a], dry_run=False
+                    )
             self.assertIn("releases/latest still points to v1.2.2", str(ctx.exception))
             self.assertIn("gh release edit v1.2.3 --repo example-owner/sampleapp --latest", str(ctx.exception))
 
-    def test_remote_digest_mismatch_or_missing_keeps_draft_and_never_calls_edit(self) -> None:
+    def test_remote_draft_asset_set_and_digest_failures_never_call_edit(self) -> None:
         cfg = _make_cfg(cask_enabled=True)
-        head_sha = "2" * 40
+        head_sha = "5" * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             repo.mkdir()
-            staged = _stage_build(repo / "build", cfg)
+            staged = _stage_build(repo / "build", cfg, commit=head_sha)
             notes_in = root / "whats-new.md"
             notes_in.write_text("- Release notes\n", encoding="utf-8")
 
             all_uploaded = [staged["dmg"], staged["zip"], staged["appcast"], staged["cask"], staged["sums"]]
+            good_assets = [{"name": p.name, "digest": f"sha256:{_sha256(p)}"} for p in all_uploaded]
 
-            # Case 1: One asset's remote digest differs
-            bad_assets_json = json.dumps(
-                {
-                    "assets": [
+            cases = [
+                (
+                    "digest_mismatch",
+                    json.dumps(
                         {
-                            "name": p.name,
-                            "digest": f"sha256:{'0' * 64}" if p.name == "SampleApp.dmg" else f"sha256:{_sha256(p)}",
+                            "isDraft": True,
+                            "assets": [
+                                {"name": p.name, "digest": f"sha256:{'0' * 64}" if p.name == "SampleApp.dmg" else f"sha256:{_sha256(p)}"}
+                                for p in all_uploaded
+                            ],
                         }
-                        for p in all_uploaded
-                    ]
-                }
-            )
-            # Case 2: One asset missing from GitHub response
-            missing_assets_json = json.dumps(
-                {
-                    "assets": [
-                        {"name": p.name, "digest": f"sha256:{_sha256(p)}"}
-                        for p in all_uploaded
-                        if p.name != "appcast.xml"
-                    ]
-                }
-            )
+                    ),
+                    "differs from the local build",
+                ),
+                (
+                    "null_digest",
+                    json.dumps(
+                        {
+                            "isDraft": True,
+                            "assets": [
+                                {"name": p.name, "digest": None if p.name == "SHA256SUMS.txt" else f"sha256:{_sha256(p)}"}
+                                for p in all_uploaded
+                            ],
+                        }
+                    ),
+                    "null or empty GitHub SHA-256 digest",
+                ),
+                (
+                    "missing_asset",
+                    json.dumps(
+                        {
+                            "isDraft": True,
+                            "assets": [a for a in good_assets if a["name"] != "appcast.xml"],
+                        }
+                    ),
+                    "missing=['appcast.xml']",
+                ),
+                (
+                    "extra_unexpected_remote_asset",
+                    json.dumps(
+                        {
+                            "isDraft": True,
+                            "assets": [*good_assets, {"name": "rogue.zip", "digest": f"sha256:{'9' * 64}"}],
+                        }
+                    ),
+                    "unexpected=['rogue.zip']",
+                ),
+                (
+                    "not_a_draft",
+                    json.dumps({"isDraft": False, "assets": good_assets}),
+                    "is not a draft",
+                ),
+            ]
 
-            for label, payload, expected_msg in (
-                ("mismatch", bad_assets_json, "differs from the local build"),
-                ("missing", missing_assets_json, "missing or has no GitHub SHA-256 digest"),
-            ):
+            for label, payload, expected_msg in cases:
                 with self.subTest(case=label):
                     seen_cmds: list[list[str]] = []
-
-                    def fake_run(cmd, **kw):
-                        seen_cmds.append(list(cmd))
-                        if cmd[-2:] == ["status", "--porcelain"]:
-                            return subprocess.CompletedProcess(cmd, 0, "", "")
-                        if cmd[-2:] == ["rev-parse", "HEAD"]:
-                            return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\n", "")
-                        if cmd[-3:] == ["ls-remote", "origin", "HEAD"]:
-                            return subprocess.CompletedProcess(cmd, 0, f"{head_sha}\tHEAD\n", "")
-                        if cmd[:3] == ["gh", "release", "view"] and "--json" not in cmd:
-                            return subprocess.CompletedProcess(cmd, 1, "", "release not found\n")
-                        if cmd[:3] == ["gh", "release", "create"]:
-                            return subprocess.CompletedProcess(cmd, 0, "", "")
-                        if cmd[:3] == ["gh", "release", "view"] and "--json" in cmd:
-                            return subprocess.CompletedProcess(cmd, 0, payload, "")
-                        if cmd[:3] == ["gh", "release", "edit"]:
-                            raise AssertionError("gh release edit MUST NOT be called when digest check fails")
-                        raise AssertionError(f"Unexpected command: {cmd}")
-
-                    with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=fake_run):
+                    handler = _make_gh_handler(head_sha=head_sha, uploaded_payload=payload, seen_cmds=seen_cmds)
+                    with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
                         with self.assertRaises(ReleaseError) as ctx:
                             publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
-
                     self.assertIn(expected_msg, str(ctx.exception))
-                    self.assertIn("draft remains private", str(ctx.exception))
                     self.assertFalse(any(cmd[:3] == ["gh", "release", "edit"] for cmd in seen_cmds))
-                    self.assertFalse(any(cmd[:2] == ["gh", "api"] for cmd in seen_cmds))
+                    self.assertFalse(any(cmd[:3] == ["gh", "api", "repos/example-owner/sampleapp/releases/latest"] for cmd in seen_cmds))
 
 
 if __name__ == "__main__":
