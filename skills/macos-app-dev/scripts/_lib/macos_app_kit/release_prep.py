@@ -381,13 +381,16 @@ def _check_previous_release_continuity(
     allow_cert_migration: bool,
     delta_dir: Path | None = None,
     verify_swift_path: Path | None = None,
+    previous_tag_out: list[str | None] | None = None,
 ) -> _DeltaBase | None:
     count_raw = subprocess.check_output(
         ["gh", "release", "list", "--repo", repo, "--exclude-drafts", "--exclude-pre-releases", "--limit", "1", "--json", "tagName", "--jq", "length"],
         text=True,
     ).strip()
     if count_raw == "0":
-        return
+        if previous_tag_out is not None:
+            previous_tag_out.append(None)
+        return None
 
     previous_tag = subprocess.check_output(
         ["gh", "release", "view", "--repo", repo, "--json", "tagName", "--jq", ".tagName"],
@@ -444,6 +447,8 @@ def _check_previous_release_continuity(
         for key in ("SUPublicEDKey", "SUFeedURL"):
             if old_info.get(key) != current_info.get(key):
                 raise ReleaseError(f"{key} differs from latest release; update channel continuity broken.")
+    if previous_tag_out is not None:
+        previous_tag_out.append(previous_tag)
     if delta_dir is None:
         return None
     if not verify_swift_path or not all(re.fullmatch(r"[0-9]+", info["CFBundleVersion"]) for info in (old_info, current_info)):
@@ -515,6 +520,27 @@ def _promote_atomically(outputs: Iterable[Path], build_dir: Path) -> None:
     promote_files_atomically([(src, build_dir / src.name) for src in outputs])
 
 
+def _read_git_head_and_clean(repo_real: Path) -> tuple[str | None, bool]:
+    """Return (HEAD sha or None if not a git repo, working tree clean flag)."""
+    head_proc = subprocess.run(
+        ["git", "-C", str(repo_real), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head_proc.returncode != 0 or not head_proc.stdout.strip():
+        return None, False
+    head_sha = head_proc.stdout.strip()
+    status_proc = subprocess.run(
+        ["git", "-C", str(repo_real), "status", "--porcelain", "--untracked-files=normal"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    is_clean = status_proc.returncode == 0 and not status_proc.stdout.strip()
+    return head_sha, is_clean
+
+
 def prepare_release(
     cfg: dict[str, Any],
     repo_root: Path,
@@ -531,9 +557,11 @@ def prepare_release(
     """Validate release continuity, check DMG & ZIP, render notes/cask/feed, and promote atomically."""
     _parse_semver(tag)
     repo_real = repo_root.resolve()
-    out_build = build_dir if build_dir is not None else repo_real / "build"
+    out_build = _anchor_raw_path_no_symlink(build_dir, "build directory") if build_dir is not None else (repo_real / "build")
     if out_build.is_symlink():
         raise ReleaseError("Refusing symlinked build directory")
+
+    initial_commit, initial_clean = _read_git_head_and_clean(repo_real)
 
     notarized = resolve_env(cfg, "NOTARIZE") == "1"
     if notarized and community_account is not None:
@@ -584,6 +612,7 @@ def prepare_release(
                 subprocess.run(["xcrun", "stapler", "validate", str(item)], check=True)
 
         previous = None
+        previous_latest_tag: str | None = None
         if not skip_github_checks:
             remote_raw = subprocess.check_output(
                 ["gh", "repo", "view", release_repo, "--json", "nameWithOwner,visibility"],
@@ -595,6 +624,7 @@ def prepare_release(
             if remote.get("nameWithOwner") != release_repo:
                 raise ReleaseError(f"Use canonical GitHub casing {remote.get('nameWithOwner')!r}")
             use_delta = cfg["updates"]["enabled"] and cfg["updates"].get("deltaUpdates") and not allow_cert_migration
+            prev_tag_box: list[str | None] = []
             previous = _check_previous_release_continuity(
                 cfg,
                 repo=release_repo,
@@ -604,7 +634,9 @@ def prepare_release(
                 allow_cert_migration=allow_cert_migration,
                 delta_dir=stage / "base" if use_delta else None,
                 verify_swift_path=verify_swift_path,
+                previous_tag_out=prev_tag_box,
             )
+            previous_latest_tag = prev_tag_box[0] if prev_tag_box else None
 
         staged_outputs: list[Path] = [candidate_zip]
         if cfg["packaging"]["homebrewCask"]["enabled"]:
@@ -698,21 +730,22 @@ def prepare_release(
         checksums.write_text("".join(f"{_digest_sha256(p)}  {p.name}\n" for p in checksum_targets), encoding="utf-8")
         staged_outputs.append(checksums)
 
-        head_proc = subprocess.run(
-            ["git", "-C", str(repo_real), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        staged_commit = head_proc.stdout.strip() if head_proc.returncode == 0 and head_proc.stdout.strip() else None
+        final_commit, final_clean = _read_git_head_and_clean(repo_real)
+        if initial_commit is not None and final_commit != initial_commit:
+            raise ReleaseError(
+                f"Git HEAD changed during prepare-release ({initial_commit[:12]} -> "
+                f"{final_commit[:12] if final_commit else 'missing'}). Re-run prepare-release on a stable commit."
+            )
         provenance_path = stage / STAGING_PROVENANCE_FILENAME
         provenance = {
             "schemaVersion": 1,
             "tag": tag,
-            "commit": staged_commit,
+            "commit": initial_commit,
+            "workingTreeClean": bool(initial_commit is not None and initial_clean and final_clean),
             "repository": release_repo,
             "notarized": notarized,
             "githubChecksPassed": not skip_github_checks,
+            "previousLatestTag": previous_latest_tag,
             "artifacts": {p.name: _digest_sha256(p).lower() for p in staged_outputs if p.parent == stage},
         }
         provenance_path.write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -725,27 +758,77 @@ def prepare_release(
 
 STAGING_PROVENANCE_FILENAME = ".release-staging.json"
 COMMUNITY_NOTES_MARKER = "**Free Community build.**"
-COMMUNITY_NOTES_ANCHOR = f"\n\n{COMMUNITY_NOTES_MARKER}"
+_COMMUNITY_INSTALL_BOUNDARY_RE = re.compile(
+    r"(\[SHA-256\]\(https://github\.com/[^\s)]+/releases/download/[^\s)]+/SHA256SUMS\.txt\)\n\n)"
+    r"(\*\*Free Community build\.\*\*)"
+)
 _SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})  (.+)$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_NON_404_HTTP_RE = re.compile(r"(?:\bHTTP\s+(?!404\b)[1-5]\d{2}\b|\"status\"\s*:\s*\"(?!404\")[1-5]\d{2}\")", re.IGNORECASE)
+_EXACT_HTTP_404_RE = re.compile(r"(?:\bHTTP\s+404\b|\"status\"\s*:\s*\"404\")", re.IGNORECASE)
+_EXACT_GH_RELEASE_NOT_FOUND_RE = re.compile(r"(?im)^(?:gh:\s*)?release not found\s*$")
+_MACOS_SYSTEM_SYMLINK_ALIASES = frozenset({"/tmp", "/var", "/etc"})
+
+
+def _anchor_raw_path_no_symlink(raw: str | Path, label: str) -> Path:
+    """Anchor a caller-supplied path without lexical '..' collapse and reject any symlink component."""
+    raw_path = Path(raw)
+    if raw_path.is_absolute():
+        cur = Path(raw_path.anchor)
+        for part in raw_path.parts[1:]:
+            cur = cur / part
+            if str(cur) in _MACOS_SYSTEM_SYMLINK_ALIASES:
+                continue
+            if cur.is_symlink():
+                raise ReleaseError(f"Refusing symlinked {label}: {raw}")
+        anchored = raw_path
+    else:
+        base = Path.cwd()
+        cur = base
+        for part in raw_path.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ReleaseError(f"Refusing symlinked {label}: {raw}")
+        anchored = base / raw_path
+    if str(anchored) not in _MACOS_SYSTEM_SYMLINK_ALIASES and anchored.is_symlink():
+        raise ReleaseError(f"Refusing symlinked {label}: {raw}")
+    return anchored.resolve(strict=False)
+
+
+def _is_gh_api_404(proc: subprocess.CompletedProcess[str]) -> bool:
+    """Return True only when `gh api` failed specifically with HTTP 404 Not Found."""
+    if proc.returncode == 0:
+        return False
+    combined = f"{proc.stderr}\n{proc.stdout}".strip()
+    if not combined or _NON_404_HTTP_RE.search(combined):
+        return False
+    return bool(_EXACT_HTTP_404_RE.search(combined)) and "not found" in combined.lower()
+
+
+def _is_gh_release_not_found(proc: subprocess.CompletedProcess[str]) -> bool:
+    """Return True only when `gh release view` failed with an exact release-not-found diagnostic."""
+    if proc.returncode == 0:
+        return False
+    combined = f"{proc.stderr}\n{proc.stdout}".strip()
+    if not combined or _NON_404_HTTP_RE.search(combined):
+        return False
+    return bool(_EXACT_GH_RELEASE_NOT_FOUND_RE.search(combined))
 
 
 def merge_community_release_notes(template_text: str, notes_text: str) -> str:
-    """Insert changelog notes right before the Community Track installation paragraph."""
+    """Insert changelog notes right between the download header and the Community Track installation paragraph."""
     body = notes_text.strip()
     if not body:
         raise ReleaseError("Release notes file is empty; pass a non-empty Markdown file via --notes-file.")
-    count = template_text.count(COMMUNITY_NOTES_ANCHOR)
-    if count != 1:
+    matches = list(_COMMUNITY_INSTALL_BOUNDARY_RE.finditer(template_text))
+    if len(matches) != 1:
         raise ReleaseError(
-            f"Expected installation paragraph anchor {COMMUNITY_NOTES_ANCHOR!r} exactly once in release-notes.md "
-            f"(found {count}). Re-run prepare-release for a Community Track build before publishing."
+            f"Expected Community Track download-to-installation boundary exactly once in release-notes.md "
+            f"(found {len(matches)}). Re-run prepare-release for a Community Track build before publishing."
         )
-    return template_text.replace(
-        COMMUNITY_NOTES_ANCHOR,
-        f"\n\n{body}\n\n### Installation · 安装\n\n{COMMUNITY_NOTES_MARKER}",
-        1,
-    )
+    match = matches[0]
+    replacement = f"{match.group(1)}{body}\n\n### Installation · 安装\n\n{match.group(2)}"
+    return template_text[: match.start()] + replacement + template_text[match.end() :]
 
 
 def _parse_and_verify_sha256sums(sums_path: Path, build_dir: Path) -> list[tuple[str, str, Path]]:
@@ -889,8 +972,8 @@ def _verify_staging_provenance(
     release_repo: str,
     expected_sums_names: set[str],
     dry_run: bool,
-) -> None:
-    """Verify build/.release-staging.json binds staged artifacts to tag, HEAD, repo, and live checks."""
+) -> tuple[dict[str, str], str | None]:
+    """Verify build/.release-staging.json and return (verified artifact digests, previousLatestTag)."""
     prov_path = build_dir / STAGING_PROVENANCE_FILENAME
     if prov_path.is_symlink() or not prov_path.is_file():
         raise ReleaseError(
@@ -921,10 +1004,24 @@ def _verify_staging_provenance(
             f"Staged build/ was prepared for commit {prov.get('commit')!r}, not current HEAD {commit!r}. "
             f"Re-run `prepare-release {tag}` on current HEAD."
         )
+    if prov.get("workingTreeClean") is not True:
+        raise ReleaseError(
+            "Staged build/ was prepared from a dirty working tree. "
+            f"Re-run `prepare-release {tag}` on a clean commit."
+        )
     if not dry_run and prov.get("githubChecksPassed") is not True:
         raise ReleaseError(
             "Staged build/ was prepared with --skip-github-checks and cannot be published. "
             f"Re-run `prepare-release {tag}` without --skip-github-checks first."
+        )
+    if "previousLatestTag" not in prov:
+        raise ReleaseError(
+            f"Staging provenance {prov_path} is missing previousLatestTag. Re-run `prepare-release {tag}`."
+        )
+    previous_latest_tag = prov["previousLatestTag"]
+    if previous_latest_tag is not None and (not isinstance(previous_latest_tag, str) or not previous_latest_tag.strip()):
+        raise ReleaseError(
+            f"Malformed previousLatestTag in {prov_path}: {previous_latest_tag!r}. Re-run `prepare-release {tag}`."
         )
 
     prov_artifacts = prov.get("artifacts")
@@ -939,6 +1036,7 @@ def _verify_staging_provenance(
             f"Staging provenance artifact set mismatch (missing={missing}, extra={extra}). "
             f"Re-run `prepare-release {tag}`."
         )
+    verified_digests: dict[str, str] = {}
     for name, recorded_hex in prov_artifacts.items():
         if not isinstance(recorded_hex, str) or not _SHA256_HEX_RE.fullmatch(recorded_hex.lower()):
             raise ReleaseError(f"Malformed digest for {name!r} in {prov_path}. Re-run `prepare-release {tag}`.")
@@ -951,6 +1049,8 @@ def _verify_staging_provenance(
                 f"Staged artifact {name!r} changed after prepare-release "
                 f"(expected {recorded_hex.lower()}, got {actual_hex}). Re-run `prepare-release {tag}`."
             )
+        verified_digests[name] = recorded_hex.lower()
+    return verified_digests, previous_latest_tag
 
 
 def _collect_community_assets(
@@ -958,9 +1058,10 @@ def _collect_community_assets(
     build_dir: Path,
     sums_path: Path,
     sums_entries: list[tuple[str, str, Path]],
+    provenance_digests: dict[str, str],
     extra_assets: Iterable[Path],
 ) -> tuple[list[Path], dict[str, str]]:
-    """Collect deduplicated release assets and their verified local SHA-256 digests."""
+    """Collect deduplicated release assets bound to provenance-verified SHA-256 digests."""
     ordered_assets: list[Path] = []
     digests_by_name: dict[str, str] = {}
     seen_resolved: dict[str, Path] = {}
@@ -976,10 +1077,14 @@ def _collect_community_assets(
         ordered_assets.append(path)
         digests_by_name[name] = (digest_hex if digest_hex is not None else _digest_sha256(resolved)).lower()
 
-    for _name, expected_hex, asset_path in sums_entries:
-        _add(asset_path, expected_hex)
+    for name, expected_hex, asset_path in sums_entries:
+        prov_hex = provenance_digests[name]
+        if expected_hex != prov_hex:
+            raise ReleaseError(f"Digest mismatch between SHA256SUMS.txt and staging provenance for {name!r}")
+        _add(asset_path, prov_hex)
 
-    _add(sums_path)
+    # Reuse the provenance-verified SHA256SUMS.txt digest rather than re-hashing from disk.
+    _add(sums_path, provenance_digests["SHA256SUMS.txt"])
 
     cask_cfg = cfg["packaging"]["homebrewCask"]
     if cask_cfg["enabled"]:
@@ -987,13 +1092,10 @@ def _collect_community_assets(
         if cask_path.is_symlink():
             raise ReleaseError(f"Refusing symlinked Homebrew Cask file: {cask_path}")
         if cask_path.is_file():
-            _add(cask_path)
+            _add(cask_path, provenance_digests[cask_path.name])
 
     for raw_extra in extra_assets:
-        raw_extra_path = Path(raw_extra)
-        if raw_extra_path.is_symlink():
-            raise ReleaseError(f"Refusing symlinked extra asset: {raw_extra}")
-        extra_path = raw_extra_path.resolve()
+        extra_path = _anchor_raw_path_no_symlink(raw_extra, "extra asset")
         if not extra_path.is_file():
             raise ReleaseError(f"Missing extra asset: {raw_extra}")
         _add(extra_path)
@@ -1026,17 +1128,13 @@ def publish_community_release(
         raise ReleaseError("publish-community is only for Community Track releases (NOTARIZE is enabled).")
 
     repo_real = repo_root.resolve()
-    raw_build = Path(build_dir) if build_dir is not None else (repo_real / "build")
-    if raw_build.is_symlink():
-        raise ReleaseError(f"Refusing symlinked build directory: {raw_build}")
-    out_build = raw_build.resolve()
+    out_build = _anchor_raw_path_no_symlink(build_dir, "build directory") if build_dir is not None else (repo_real / "build")
+    if out_build.is_symlink():
+        raise ReleaseError(f"Refusing symlinked build directory: {out_build}")
     if not out_build.is_dir():
         raise ReleaseError(f"Missing build directory: {out_build}")
 
-    raw_notes = Path(notes_file)
-    if raw_notes.is_symlink():
-        raise ReleaseError(f"Refusing symlinked release notes file: {notes_file}")
-    notes_path = raw_notes.resolve()
+    notes_path = _anchor_raw_path_no_symlink(notes_file, "release notes file")
     if not notes_path.is_file():
         raise ReleaseError(f"Missing release notes file: {notes_file}")
     notes_text = notes_path.read_text(encoding="utf-8")
@@ -1096,7 +1194,7 @@ def publish_community_release(
         dmg_sha256=dmg_sha256,
     )
 
-    _verify_staging_provenance(
+    provenance_digests, expected_prev_latest = _verify_staging_provenance(
         out_build,
         tag=tag,
         commit=commit,
@@ -1106,7 +1204,9 @@ def publish_community_release(
     )
 
     merged_notes = merge_community_release_notes(template_text, notes_text)
-    assets, expected_digests = _collect_community_assets(cfg, out_build, sums_path, sums_entries, extra_assets)
+    assets, expected_digests = _collect_community_assets(
+        cfg, out_build, sums_path, sums_entries, provenance_digests, extra_assets
+    )
 
     if not dry_run:
         default_branch = _run_checked_output(
@@ -1137,8 +1237,8 @@ def publish_community_release(
             raise ReleaseError(
                 f"Git tag {tag} already exists on {release_repo}. Delete the existing tag or bump the version first."
             )
-        tag_err = f"{existing_tag.stderr}\n{existing_tag.stdout}".strip()
-        if not ("404" in tag_err and "not found" in tag_err.lower()):
+        if not _is_gh_api_404(existing_tag):
+            tag_err = f"{existing_tag.stderr}\n{existing_tag.stdout}".strip()
             raise ReleaseError(
                 f"Could not verify whether tag {tag} exists on {release_repo}: {tag_err or f'exit {existing_tag.returncode}'}"
             )
@@ -1151,8 +1251,8 @@ def publish_community_release(
         )
         if existing.returncode == 0:
             raise ReleaseError(f"A release or draft for {tag} already exists in {release_repo}.")
-        existing_err = f"{existing.stderr}\n{existing.stdout}".strip()
-        if "release not found" not in existing_err.lower():
+        if not _is_gh_release_not_found(existing):
+            existing_err = f"{existing.stderr}\n{existing.stdout}".strip()
             raise ReleaseError(
                 f"Could not check whether release {tag} already exists in {release_repo}: "
                 f"{existing_err or f'exit {existing.returncode}'}"
@@ -1204,9 +1304,9 @@ def publish_community_release(
 
     _run_checked_output(create_cmd, f"Failed to create draft release {tag} in {release_repo}")
 
-    # GitHub computes SHA-256 digests on upload; verify draft state, exact asset set, and every digest before publishing.
+    # GitHub computes SHA-256 digests on upload; verify draft state, targetCommitish, exact asset set, and every digest.
     assets_json = _run_checked_output(
-        ["gh", "release", "view", tag, "--repo", release_repo, "--json", "isDraft,assets"],
+        ["gh", "release", "view", tag, "--repo", release_repo, "--json", "isDraft,targetCommitish,assets"],
         f"Failed to read uploaded assets for draft {tag}; draft remains private",
     )
     try:
@@ -1223,6 +1323,11 @@ def publish_community_release(
         raise ReleaseError(
             f"Fetched release {tag} in {release_repo} is not a draft (isDraft={parsed_release.get('isDraft')!r}); "
             "refusing to edit."
+        )
+    if parsed_release.get("targetCommitish") != commit:
+        raise ReleaseError(
+            f"Draft release {tag} targets commit {parsed_release.get('targetCommitish')!r}, expected {commit!r}. "
+            "The draft remains private. Delete the draft release and retry."
         )
     remote_assets_raw = parsed_release.get("assets")
     if not isinstance(remote_assets_raw, list):
@@ -1269,6 +1374,48 @@ def publish_community_release(
                 f"(expected {expected_digest}, got {actual_digest}). "
                 "The draft remains private. Delete the draft release and retry."
             )
+
+    # Re-verify before publishing that no concurrent tag or release appeared since preflight/staging.
+    post_upload_tag = subprocess.run(
+        ["gh", "api", f"repos/{release_repo}/git/ref/tags/{tag_ref}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if post_upload_tag.returncode == 0:
+        raise ReleaseError(
+            f"Git tag {tag} appeared on {release_repo} during upload. "
+            "The draft remains private. Delete the draft/tag and retry."
+        )
+    if not _is_gh_api_404(post_upload_tag):
+        tag_err = f"{post_upload_tag.stderr}\n{post_upload_tag.stdout}".strip()
+        raise ReleaseError(
+            f"Could not re-verify tag {tag} on {release_repo} before publishing; draft remains private: "
+            f"{tag_err or f'exit {post_upload_tag.returncode}'}"
+        )
+
+    pre_pub_latest = subprocess.run(
+        ["gh", "api", f"repos/{release_repo}/releases/latest", "--jq", ".tag_name"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if pre_pub_latest.returncode == 0:
+        current_latest: str | None = pre_pub_latest.stdout.strip() or None
+    elif _is_gh_api_404(pre_pub_latest):
+        current_latest = None
+    else:
+        lat_err = f"{pre_pub_latest.stderr}\n{pre_pub_latest.stdout}".strip()
+        raise ReleaseError(
+            f"Could not re-check repos/{release_repo}/releases/latest before publishing draft {tag}; "
+            f"draft remains private: {lat_err or f'exit {pre_pub_latest.returncode}'}"
+        )
+    if current_latest != expected_prev_latest:
+        raise ReleaseError(
+            f"Latest release on {release_repo} changed since prepare-release "
+            f"(expected {expected_prev_latest!r}, found {current_latest!r}). "
+            f"The draft {tag} remains private. Delete the draft and re-run prepare-release {tag}."
+        )
 
     _run_checked_output(
         ["gh", "release", "edit", tag, "--repo", release_repo, "--draft=false", "--latest"],

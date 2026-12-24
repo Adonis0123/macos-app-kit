@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -21,10 +22,16 @@ from macos_app_kit.config import validate_config  # noqa: E402
 from macos_app_kit.release_prep import (  # noqa: E402
     STAGING_PROVENANCE_FILENAME,
     ReleaseError,
+    _is_gh_api_404,
+    _is_gh_release_not_found,
     merge_community_release_notes,
+    prepare_release,
     publish_community_release,
     render_release_notes,
 )
+
+RELEASE_TEMPLATES = ROOT / "skills" / "macos-app-release" / "templates"
+VERIFY_SWIFT = ROOT / "skills" / "macos-app-release" / "scripts" / "verify-update.swift"
 
 
 def _sha256(path: Path) -> str:
@@ -92,6 +99,8 @@ def _stage_build(
     commit: str = "a" * 40,
     include_delta: bool = False,
     github_checks_passed: bool = True,
+    working_tree_clean: bool = True,
+    previous_latest_tag: str | None = "v1.2.2",
     write_provenance: bool = True,
     notarized: bool = False,
 ) -> dict[str, Path]:
@@ -156,9 +165,11 @@ def _stage_build(
             "schemaVersion": 1,
             "tag": tag,
             "commit": commit,
+            "workingTreeClean": working_tree_clean,
             "repository": repo,
             "notarized": notarized,
             "githubChecksPassed": github_checks_passed,
+            "previousLatestTag": previous_latest_tag,
             "artifacts": {p.name: _sha256(p) for p in prov_files},
         }
         prov_path = build_dir / STAGING_PROVENANCE_FILENAME
@@ -185,16 +196,20 @@ def _make_gh_handler(
     remote_head_sha: str | None = None,
     tag: str = "v1.2.3",
     tag_exists: bool = False,
+    tag_appears_after_upload: bool = False,
     tag_check_error: str | None = None,
     release_exists: bool = False,
     release_check_error: str | None = None,
     uploaded_payload: str = "",
-    latest_tag: str | None = None,
+    pre_publish_latest: str | None = "v1.2.2",
+    post_publish_latest: str | None = None,
+    on_create=None,
     status_stdout: str = "",
     seen_cmds: list[list[str]] | None = None,
 ):
     effective_remote_head = head_sha if remote_head_sha is None else remote_head_sha
-    effective_latest = tag if latest_tag is None else latest_tag
+    effective_post_latest = tag if post_publish_latest is None else post_publish_latest
+    state = {"created": False, "published": False}
 
     def handler(cmd, **kw):
         if seen_cmds is not None:
@@ -210,7 +225,7 @@ def _make_gh_handler(
         if cmd[:3] == ["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"]:
             if tag_check_error is not None:
                 return subprocess.CompletedProcess(cmd, 1, "", tag_check_error)
-            if tag_exists:
+            if tag_exists or (tag_appears_after_upload and state["created"]):
                 return subprocess.CompletedProcess(cmd, 0, '{"ref":"refs/tags/' + tag + '"}', "")
             return subprocess.CompletedProcess(cmd, 1, "", "gh: Not Found (HTTP 404)\n")
         if cmd[:3] == ["gh", "release", "view"] and "--json" not in cmd:
@@ -220,13 +235,22 @@ def _make_gh_handler(
                 return subprocess.CompletedProcess(cmd, 0, f"{tag}\n", "")
             return subprocess.CompletedProcess(cmd, 1, "", "release not found\n")
         if cmd[:3] == ["gh", "release", "create"]:
+            state["created"] = True
+            if on_create is not None:
+                on_create(cmd)
             return subprocess.CompletedProcess(cmd, 0, f"https://github.com/{repo}/releases/tag/{tag}\n", "")
         if cmd[:3] == ["gh", "release", "view"] and "--json" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, uploaded_payload, "")
+            payload = uploaded_payload() if callable(uploaded_payload) else uploaded_payload
+            return subprocess.CompletedProcess(cmd, 0, payload, "")
         if cmd[:3] == ["gh", "release", "edit"]:
+            state["published"] = True
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[:3] == ["gh", "api", f"repos/{repo}/releases/latest"]:
-            return subprocess.CompletedProcess(cmd, 0, f"{effective_latest}\n", "")
+            if not state["published"]:
+                if pre_publish_latest is None:
+                    return subprocess.CompletedProcess(cmd, 1, "", "gh: Not Found (HTTP 404)\n")
+                return subprocess.CompletedProcess(cmd, 0, f"{pre_publish_latest}\n", "")
+            return subprocess.CompletedProcess(cmd, 0, f"{effective_post_latest}\n", "")
         raise AssertionError(f"Unexpected command: {cmd}")
 
     return handler
@@ -290,7 +314,7 @@ class TestPublishCommunity(unittest.TestCase):
             )
             self.assertNotIn(STAGING_PROVENANCE_FILENAME, asset_names)
 
-    def test_cli_resolves_relative_paths_and_rejects_raw_build_dir_symlink(self) -> None:
+    def test_cli_resolves_relative_paths_and_rejects_raw_and_dotdot_symlinks(self) -> None:
         cfg = _make_cfg(cask_enabled=False)
         head_sha = "b" * 40
         cli_mod = _load_cli_module()
@@ -332,92 +356,108 @@ class TestPublishCommunity(unittest.TestCase):
                 os.chdir(old_cwd)
 
             self.assertEqual(rc, 0)
-            out = stdout_buf.getvalue()
-            self.assertIn("Dry run for v1.2.3", out)
-            self.assertIn("bonus.txt", out)
+            self.assertIn("Dry run for v1.2.3", stdout_buf.getvalue())
+            self.assertIn("bonus.txt", stdout_buf.getvalue())
             self.assertIn("- Relative path notes", (repo / "build" / "release-notes-final.md").read_text(encoding="utf-8"))
 
-            # Raw --build-dir symlink MUST be rejected before .resolve() dereferences it
+            # Reject direct leaf symlinks AND `symlink/..` traversal paths (which os.path.abspath would collapse)
             symlink_build = caller_cwd / "symlink-build"
             symlink_build.symlink_to(repo / "build")
-            stderr_buf = io.StringIO()
-            try:
-                os.chdir(caller_cwd)
-                with mock.patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "macos-release.py",
-                        "--repo",
-                        str(repo),
-                        "publish-community",
-                        "v1.2.3",
-                        "--build-dir",
-                        "symlink-build",
-                        "--notes-file",
-                        "whats-new.md",
-                        "--dry-run",
-                    ],
-                ), mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler), redirect_stderr(stderr_buf):
-                    rc_sym = cli_mod.main()
-            finally:
-                os.chdir(old_cwd)
-            self.assertEqual(rc_sym, 1)
-            self.assertIn("Refusing symlinked build directory", stderr_buf.getvalue())
-
-            # Raw --notes-file symlink MUST also be rejected
+            symlink_dir = caller_cwd / "symlink-dir"
+            symlink_dir.symlink_to(repo)
             symlink_notes = caller_cwd / "symlink-notes.md"
             symlink_notes.symlink_to(caller_cwd / "whats-new.md")
-            stderr_buf2 = io.StringIO()
-            try:
-                os.chdir(caller_cwd)
-                with mock.patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "macos-release.py",
-                        "--repo",
-                        str(repo),
-                        "publish-community",
-                        "v1.2.3",
-                        "--notes-file",
-                        "symlink-notes.md",
-                        "--dry-run",
-                    ],
-                ), mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler), redirect_stderr(stderr_buf2):
-                    rc_nsym = cli_mod.main()
-            finally:
-                os.chdir(old_cwd)
-            self.assertEqual(rc_nsym, 1)
-            self.assertIn("Refusing symlinked release notes file", stderr_buf2.getvalue())
-
-            # Raw --extra-asset symlink MUST also be rejected
             symlink_extra = caller_cwd / "symlink-extra.txt"
             symlink_extra.symlink_to(caller_cwd / "bonus.txt")
-            stderr_buf3 = io.StringIO()
-            try:
-                os.chdir(caller_cwd)
-                with mock.patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "macos-release.py",
-                        "--repo",
-                        str(repo),
-                        "publish-community",
-                        "v1.2.3",
-                        "--notes-file",
-                        "whats-new.md",
-                        "--extra-asset",
-                        "symlink-extra.txt",
-                        "--dry-run",
-                    ],
-                ), mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler), redirect_stderr(stderr_buf3):
-                    rc_esym = cli_mod.main()
-            finally:
-                os.chdir(old_cwd)
-            self.assertEqual(rc_esym, 1)
-            self.assertIn("Refusing symlinked extra asset", stderr_buf3.getvalue())
+
+            symlink_cases = [
+                ("leaf_build", ["--build-dir", "symlink-build", "--notes-file", "whats-new.md"], "Refusing symlinked build directory"),
+                (
+                    "dotdot_build",
+                    ["--build-dir", f"symlink-dir/../{repo.name}/build", "--notes-file", "whats-new.md"],
+                    "Refusing symlinked build directory",
+                ),
+                ("leaf_notes", ["--notes-file", "symlink-notes.md"], "Refusing symlinked release notes file"),
+                ("dotdot_notes", ["--notes-file", "symlink-dir/../caller-dir/whats-new.md"], "Refusing symlinked release notes file"),
+                ("leaf_extra", ["--notes-file", "whats-new.md", "--extra-asset", "symlink-extra.txt"], "Refusing symlinked extra asset"),
+                (
+                    "dotdot_extra",
+                    ["--notes-file", "whats-new.md", "--extra-asset", "symlink-dir/../caller-dir/bonus.txt"],
+                    "Refusing symlinked extra asset",
+                ),
+            ]
+            for label, extra_cli, expected_err in symlink_cases:
+                with self.subTest(case=label):
+                    stderr_buf = io.StringIO()
+                    try:
+                        os.chdir(caller_cwd)
+                        with mock.patch.object(
+                            sys,
+                            "argv",
+                            ["macos-release.py", "--repo", str(repo), "publish-community", "v1.2.3", *extra_cli, "--dry-run"],
+                        ), mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler), redirect_stderr(stderr_buf):
+                            rc_sym = cli_mod.main()
+                    finally:
+                        os.chdir(old_cwd)
+                    self.assertEqual(rc_sym, 1)
+                    self.assertIn(expected_err, stderr_buf.getvalue())
+
+    def test_prepare_release_aborts_if_head_moves_mid_preparation(self) -> None:
+        cfg = _make_cfg(cask_enabled=False, updates_enabled=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            out_build = root / "build"
+            app_dir = out_build / "app.noindex" / "SampleApp.app"
+            (app_dir / "Contents" / "MacOS").mkdir(parents=True)
+            repo.mkdir()
+            (app_dir / "Contents" / "Info.plist").write_bytes(
+                plistlib.dumps(
+                    {
+                        "CFBundleIdentifier": "io.example.sampleapp",
+                        "CFBundleExecutable": "SampleApp",
+                        "CFBundleName": "SampleApp",
+                        "CFBundlePackageType": "APPL",
+                        "CFBundleShortVersionString": "1.2.3",
+                        "CFBundleVersion": "12",
+                        "LSMinimumSystemVersion": "15.0",
+                    }
+                )
+            )
+            (app_dir / "Contents" / "MacOS" / "SampleApp").write_bytes(b"stub")
+            (out_build / "SampleApp-1.2.3.dmg").write_bytes(b"dmg")
+            (out_build / "SampleApp-1.2.3.zip").write_bytes(b"zip")
+
+            head_calls = {"n": 0}
+
+            def moving_head_run(cmd, **kw):
+                if cmd[-2:] == ["rev-parse", "HEAD"]:
+                    head_calls["n"] += 1
+                    sha = ("1" * 40) if head_calls["n"] == 1 else ("2" * 40)
+                    return subprocess.CompletedProcess(cmd, 0, f"{sha}\n", "")
+                if cmd[-3:] == ["status", "--porcelain", "--untracked-files=normal"]:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[:2] == ["codesign", "--verify"]:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[:2] == ["lipo", "-archs"]:
+                    return subprocess.CompletedProcess(cmd, 0, "arm64 x86_64\n", "")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=moving_head_run), \
+                 mock.patch("macos_app_kit.release_prep._verify_release_zip", return_value=None), \
+                 mock.patch("macos_app_kit.release_prep.check_dmg_distribution", return_value=None):
+                with self.assertRaises(ReleaseError) as ctx:
+                    prepare_release(
+                        cfg,
+                        repo,
+                        tag="v1.2.3",
+                        templates_dir=RELEASE_TEMPLATES,
+                        verify_swift_path=VERIFY_SWIFT,
+                        build_dir=out_build,
+                        skip_github_checks=True,
+                    )
+            self.assertIn("Git HEAD changed during prepare-release", str(ctx.exception))
+            self.assertFalse((out_build / STAGING_PROVENANCE_FILENAME).exists())
 
     def test_exact_manifest_artifact_and_notes_sha_validation(self) -> None:
         cfg = _make_cfg(cask_enabled=True, updates_enabled=True)
@@ -440,7 +480,7 @@ class TestPublishCommunity(unittest.TestCase):
                     publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b1, dry_run=True)
             self.assertIn("missing=['sampleapp.rb']", str(ctx.exception))
 
-            # 2. Wrong-version ZIP or stale delta in SHA256SUMS.txt
+            # 2. Stale delta in SHA256SUMS.txt
             b2 = root / "b2"
             s2 = _stage_build(b2, cfg, commit=head_sha, include_delta=False)
             stale_delta = b2 / "SampleApp11-10.delta"
@@ -482,7 +522,7 @@ class TestPublishCommunity(unittest.TestCase):
                     publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b3, dry_run=True)
             self.assertIn("DMG SHA-256 does not match", str(ctx.exception))
 
-    def test_provenance_rejects_missing_stale_commit_and_skip_github_checks(self) -> None:
+    def test_provenance_rejects_missing_stale_dirty_and_skip_github_checks(self) -> None:
         cfg = _make_cfg(cask_enabled=True)
         head_sha = "d" * 40
         older_sha = "e" * 40
@@ -510,13 +550,40 @@ class TestPublishCommunity(unittest.TestCase):
                     publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b2, dry_run=True)
             self.assertIn("not current HEAD", str(ctx.exception))
 
-            # 3. --skip-github-checks provenance blocked on real publish (allowed on dry-run)
+            # 3. Dirty working tree during prepare-release rejected
+            b2d = root / "b2d"
+            _stage_build(b2d, cfg, commit=head_sha, working_tree_clean=False)
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b2d, dry_run=True)
+            self.assertIn("dirty working tree", str(ctx.exception))
+
+            # 4. --skip-github-checks provenance blocked on real publish (allowed on dry-run)
             b3 = root / "b3"
             _stage_build(b3, cfg, commit=head_sha, github_checks_passed=False)
             with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
                 with self.assertRaises(ReleaseError) as ctx:
                     publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, build_dir=b3, dry_run=False)
             self.assertIn("--skip-github-checks", str(ctx.exception))
+
+    def test_http_404_and_release_not_found_parsers_are_strict(self) -> None:
+        # Exact HTTP 404 matches; 4048 or HTTP 503 with Not Found in body must NOT match
+        self.assertTrue(_is_gh_api_404(subprocess.CompletedProcess([], 1, "", "gh: Not Found (HTTP 404)\n")))
+        self.assertTrue(_is_gh_api_404(subprocess.CompletedProcess([], 1, '{"message":"Not Found","status":"404"}', "")))
+        self.assertFalse(_is_gh_api_404(subprocess.CompletedProcess([], 1, "", "error 4048: resource Not Found\n")))
+        self.assertFalse(_is_gh_api_404(subprocess.CompletedProcess([], 1, "", "gh: Service Unavailable (HTTP 503): Not Found\n")))
+        self.assertFalse(_is_gh_api_404(subprocess.CompletedProcess([], 1, "", "")))
+
+        # Exact gh CLI release-not-found matches; HTTP 503 or prose containing substring must NOT match
+        self.assertTrue(_is_gh_release_not_found(subprocess.CompletedProcess([], 1, "", "release not found\n")))
+        self.assertTrue(_is_gh_release_not_found(subprocess.CompletedProcess([], 1, "", "gh: release not found\n")))
+        self.assertFalse(
+            _is_gh_release_not_found(subprocess.CompletedProcess([], 1, "", "HTTP 503 Service Unavailable\nrelease not found\n"))
+        )
+        self.assertFalse(
+            _is_gh_release_not_found(subprocess.CompletedProcess([], 1, "", "proxy error: release not found upstream\n"))
+        )
+        self.assertFalse(_is_gh_release_not_found(subprocess.CompletedProcess([], 1, "", "")))
 
     def test_remote_preflight_blocks_dirty_unpushed_existing_tag_and_non_404_gh_errors(self) -> None:
         cfg = _make_cfg(cask_enabled=True)
@@ -559,16 +626,26 @@ class TestPublishCommunity(unittest.TestCase):
                     publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
             self.assertIn("Git tag v1.2.3 already exists", str(ctx.exception))
 
-            # 4. Non-404 gh error during tag check or release check fails closed (never treated as absent!)
-            with mock.patch(
-                "macos_app_kit.release_prep.subprocess.run",
-                side_effect=_make_gh_handler(head_sha=head_sha, tag_check_error="HTTP 403: API rate limit exceeded\n"),
+            # 4. Non-404 gh errors (including HTTP 503 with 'Not Found' or '4048') fail closed
+            for tag_err in (
+                "HTTP 403: API rate limit exceeded\n",
+                "gh: Service Unavailable (HTTP 503): backend Not Found\n",
+                "error 4048: Not Found\n",
             ):
-                with self.assertRaises(ReleaseError) as ctx:
-                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
-            self.assertIn("rate limit", str(ctx.exception))
+                with self.subTest(tag_err=tag_err):
+                    with mock.patch(
+                        "macos_app_kit.release_prep.subprocess.run",
+                        side_effect=_make_gh_handler(head_sha=head_sha, tag_check_error=tag_err),
+                    ):
+                        with self.assertRaises(ReleaseError) as ctx:
+                            publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
+                    self.assertIn("Could not verify whether tag v1.2.3 exists", str(ctx.exception))
 
-            for err_text in ("To get started with GitHub CLI, please run: gh auth login\n", ""):
+            for err_text in (
+                "To get started with GitHub CLI, please run: gh auth login\n",
+                "HTTP 503: upstream said release not found\n",
+                "",
+            ):
                 with self.subTest(release_err=err_text):
                     with mock.patch(
                         "macos_app_kit.release_prep.subprocess.run",
@@ -587,8 +664,8 @@ class TestPublishCommunity(unittest.TestCase):
                     publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
             self.assertIn("already exists", str(ctx.exception))
 
-    def test_guide_name_marker_collision_does_not_break_notes_merge(self) -> None:
-        cfg = _make_cfg(guide_name="**Free Community build.** Help.html")
+    def test_multiline_guide_name_marker_collision_does_not_break_notes_merge(self) -> None:
+        cfg = _make_cfg(guide_name="Help\n\n**Free Community build.**\nGuide.html")
         template = render_release_notes(
             cfg,
             "example-owner/sampleapp",
@@ -599,16 +676,17 @@ class TestPublishCommunity(unittest.TestCase):
             built_archs=["arm64", "x86_64"],
             dmg_sha256="a" * 64,
         )
-        # Marker appears 3 times in raw text (installation paragraph + EN/ZH guide hints), but paragraph anchor occurs once!
-        self.assertEqual(template.count("**Free Community build.**"), 3)
-        merged = merge_community_release_notes(template, "- Fixed guide marker anchor")
-        self.assertIn("\n\n- Fixed guide marker anchor\n\n### Installation · 安装\n\n**Free Community build.**", merged)
-        self.assertIn("Open **`**Free Community build.** Help.html`**", merged)
+        # Even with multiline guideName injecting `\n\n**Free Community build.**`, boundary matches once!
+        self.assertEqual(template.count("\n\n**Free Community build.**"), 3)
+        merged = merge_community_release_notes(template, "- Fixed multiline guide boundary")
+        self.assertIn(
+            "[SHA-256](https://github.com/example-owner/sampleapp/releases/download/v1.2.3/SHA256SUMS.txt)\n\n"
+            "- Fixed multiline guide boundary\n\n### Installation · 安装\n\n**Free Community build.**",
+            merged,
+        )
 
         with self.assertRaises(ReleaseError):
-            merge_community_release_notes("No anchor here", "- note")
-        with self.assertRaises(ReleaseError):
-            merge_community_release_notes("\n\n**Free Community build.**\n\n**Free Community build.**", "- note")
+            merge_community_release_notes("No boundary here", "- note")
 
     def test_blocks_local_sha256_mismatch_before_remote_create(self) -> None:
         cfg = _make_cfg(cask_enabled=True)
@@ -638,7 +716,7 @@ class TestPublishCommunity(unittest.TestCase):
             root = Path(tmp)
             repo = root / "repo"
             repo.mkdir()
-            staged = _stage_build(repo / "build", cfg, commit=head_sha, include_delta=True)
+            staged = _stage_build(repo / "build", cfg, commit=head_sha, include_delta=True, previous_latest_tag="v1.2.2")
             notes_in = root / "whats-new.md"
             notes_in.write_text("- One-command publish\n", encoding="utf-8")
             extra_a = root / "extra.txt"
@@ -656,12 +734,18 @@ class TestPublishCommunity(unittest.TestCase):
             remote_payload = json.dumps(
                 {
                     "isDraft": True,
+                    "targetCommitish": head_sha,
                     "assets": [{"name": p.name, "digest": f"sha256:{_sha256(p)}"} for p in all_uploaded],
                 }
             )
 
             seen_cmds: list[list[str]] = []
-            handler = _make_gh_handler(head_sha=head_sha, uploaded_payload=remote_payload, seen_cmds=seen_cmds)
+            handler = _make_gh_handler(
+                head_sha=head_sha,
+                uploaded_payload=remote_payload,
+                pre_publish_latest="v1.2.2",
+                seen_cmds=seen_cmds,
+            )
 
             with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
                 summary = publish_community_release(
@@ -682,6 +766,8 @@ class TestPublishCommunity(unittest.TestCase):
                     ["gh", "release", "view"],
                     ["gh", "release", "create"],
                     ["gh", "release", "view"],
+                    ["gh", "api", "repos/example-owner/sampleapp/git/ref/tags/v1.2.3"],
+                    ["gh", "api", "repos/example-owner/sampleapp/releases/latest"],
                     ["gh", "release", "edit"],
                     ["gh", "api", "repos/example-owner/sampleapp/releases/latest"],
                 ],
@@ -690,8 +776,13 @@ class TestPublishCommunity(unittest.TestCase):
             self.assertIn("--draft=false", edit_cmd)
             self.assertIn("--latest", edit_cmd)
 
-            # Verify mismatch on releases/latest returns clear recovery hint
-            stale_handler = _make_gh_handler(head_sha=head_sha, uploaded_payload=remote_payload, latest_tag="v1.2.2")
+            # Verify mismatch on post-publish releases/latest returns clear recovery hint
+            stale_handler = _make_gh_handler(
+                head_sha=head_sha,
+                uploaded_payload=remote_payload,
+                pre_publish_latest="v1.2.2",
+                post_publish_latest="v1.2.2",
+            )
             with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=stale_handler):
                 with self.assertRaises(ReleaseError) as ctx:
                     publish_community_release(
@@ -700,14 +791,14 @@ class TestPublishCommunity(unittest.TestCase):
             self.assertIn("releases/latest still points to v1.2.2", str(ctx.exception))
             self.assertIn("gh release edit v1.2.3 --repo example-owner/sampleapp --latest", str(ctx.exception))
 
-    def test_remote_draft_asset_set_and_digest_failures_never_call_edit(self) -> None:
+    def test_remote_draft_target_tag_latest_drift_and_tampered_sums_never_call_edit(self) -> None:
         cfg = _make_cfg(cask_enabled=True)
         head_sha = "5" * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
             repo.mkdir()
-            staged = _stage_build(repo / "build", cfg, commit=head_sha)
+            staged = _stage_build(repo / "build", cfg, commit=head_sha, previous_latest_tag="v1.2.2")
             notes_in = root / "whats-new.md"
             notes_in.write_text("- Release notes\n", encoding="utf-8")
 
@@ -720,12 +811,14 @@ class TestPublishCommunity(unittest.TestCase):
                     json.dumps(
                         {
                             "isDraft": True,
+                            "targetCommitish": head_sha,
                             "assets": [
                                 {"name": p.name, "digest": f"sha256:{'0' * 64}" if p.name == "SampleApp.dmg" else f"sha256:{_sha256(p)}"}
                                 for p in all_uploaded
                             ],
                         }
                     ),
+                    {},
                     "differs from the local build",
                 ),
                 (
@@ -733,12 +826,14 @@ class TestPublishCommunity(unittest.TestCase):
                     json.dumps(
                         {
                             "isDraft": True,
+                            "targetCommitish": head_sha,
                             "assets": [
                                 {"name": p.name, "digest": None if p.name == "SHA256SUMS.txt" else f"sha256:{_sha256(p)}"}
                                 for p in all_uploaded
                             ],
                         }
                     ),
+                    {},
                     "null or empty GitHub SHA-256 digest",
                 ),
                 (
@@ -746,9 +841,11 @@ class TestPublishCommunity(unittest.TestCase):
                     json.dumps(
                         {
                             "isDraft": True,
+                            "targetCommitish": head_sha,
                             "assets": [a for a in good_assets if a["name"] != "appcast.xml"],
                         }
                     ),
+                    {},
                     "missing=['appcast.xml']",
                 ),
                 (
@@ -756,28 +853,81 @@ class TestPublishCommunity(unittest.TestCase):
                     json.dumps(
                         {
                             "isDraft": True,
+                            "targetCommitish": head_sha,
                             "assets": [*good_assets, {"name": "rogue.zip", "digest": f"sha256:{'9' * 64}"}],
                         }
                     ),
+                    {},
                     "unexpected=['rogue.zip']",
                 ),
                 (
                     "not_a_draft",
-                    json.dumps({"isDraft": False, "assets": good_assets}),
+                    json.dumps({"isDraft": False, "targetCommitish": head_sha, "assets": good_assets}),
+                    {},
                     "is not a draft",
+                ),
+                (
+                    "wrong_target_commitish",
+                    json.dumps({"isDraft": True, "targetCommitish": "9" * 40, "assets": good_assets}),
+                    {},
+                    "targets commit",
+                ),
+                (
+                    "tag_appeared_during_upload",
+                    json.dumps({"isDraft": True, "targetCommitish": head_sha, "assets": good_assets}),
+                    {"tag_appears_after_upload": True},
+                    "appeared on example-owner/sampleapp during upload",
+                ),
+                (
+                    "latest_changed_since_staging",
+                    json.dumps({"isDraft": True, "targetCommitish": head_sha, "assets": good_assets}),
+                    {"pre_publish_latest": "v1.2.2-hotfix"},
+                    "Latest release on example-owner/sampleapp changed since prepare-release",
                 ),
             ]
 
-            for label, payload, expected_msg in cases:
+            for label, payload, extra_kw, expected_msg in cases:
                 with self.subTest(case=label):
                     seen_cmds: list[list[str]] = []
-                    handler = _make_gh_handler(head_sha=head_sha, uploaded_payload=payload, seen_cmds=seen_cmds)
+                    handler = _make_gh_handler(
+                        head_sha=head_sha,
+                        uploaded_payload=payload,
+                        pre_publish_latest=extra_kw.get("pre_publish_latest", "v1.2.2"),
+                        tag_appears_after_upload=extra_kw.get("tag_appears_after_upload", False),
+                        seen_cmds=seen_cmds,
+                    )
                     with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=handler):
                         with self.assertRaises(ReleaseError) as ctx:
                             publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
                     self.assertIn(expected_msg, str(ctx.exception))
                     self.assertFalse(any(cmd[:3] == ["gh", "release", "edit"] for cmd in seen_cmds))
-                    self.assertFalse(any(cmd[:3] == ["gh", "api", "repos/example-owner/sampleapp/releases/latest"] for cmd in seen_cmds))
+
+            # Tampering SHA256SUMS.txt on disk right before upload fails against provenance-bound digest
+            def tamper_sums_on_create(_cmd):
+                staged["sums"].write_text(staged["sums"].read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+
+            def dynamic_uploaded_payload():
+                return json.dumps(
+                    {
+                        "isDraft": True,
+                        "targetCommitish": head_sha,
+                        "assets": [{"name": p.name, "digest": f"sha256:{_sha256(p)}"} for p in all_uploaded],
+                    }
+                )
+
+            seen_tamper: list[list[str]] = []
+            tamper_handler = _make_gh_handler(
+                head_sha=head_sha,
+                uploaded_payload=dynamic_uploaded_payload,
+                on_create=tamper_sums_on_create,
+                seen_cmds=seen_tamper,
+            )
+            with mock.patch("macos_app_kit.release_prep.subprocess.run", side_effect=tamper_handler):
+                with self.assertRaises(ReleaseError) as ctx:
+                    publish_community_release(cfg, repo, tag="v1.2.3", notes_file=notes_in, dry_run=False)
+            self.assertIn("SHA256SUMS.txt", str(ctx.exception))
+            self.assertIn("differs from the local build", str(ctx.exception))
+            self.assertFalse(any(cmd[:3] == ["gh", "release", "edit"] for cmd in seen_tamper))
 
 
 if __name__ == "__main__":

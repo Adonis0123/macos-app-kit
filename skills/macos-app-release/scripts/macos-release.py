@@ -22,6 +22,7 @@ from macos_app_kit.dmg_packager import PackagingError, create_zip_archive, packa
 from macos_app_kit.macho_signing import SigningError, is_developer_id_identity, verify_identity_available
 from macos_app_kit.release_prep import (
     ReleaseError,
+    _anchor_raw_path_no_symlink,
     make_appcast,
     notarize_item,
     prepare_release,
@@ -130,8 +131,12 @@ def main() -> int:
             return _cmd_diagnose(repo, cfg_path)
 
         cfg, _ = load_config(repo, cfg_path)
-        # Preserve raw leaf symlinks for downstream symlink validation while anchoring relative paths to caller cwd.
-        build_dir = Path(os.path.abspath(args.build_dir)) if getattr(args, "build_dir", None) else (repo / "build")
+        # Inspect raw path components before resolving so `symlink/..` cannot bypass symlink rejection.
+        build_dir = (
+            _anchor_raw_path_no_symlink(args.build_dir, "build directory")
+            if getattr(args, "build_dir", None)
+            else (repo / "build")
+        )
 
         if args.command == "package-dmg":
             dmg_out, zip_out = package_dmg_and_zip(cfg, repo, templates_dir=templates_dir, build_dir=build_dir)
@@ -221,9 +226,9 @@ def main() -> int:
                         print(f"Include the signed update patch in the release: {line.split('  ', 1)[1]}")
             return 0
         if args.command == "publish-community":
-            # Anchor caller-supplied relative paths without dereferencing leaf symlinks before validation.
-            notes_file = Path(os.path.abspath(args.notes_file))
-            extra_assets = [Path(os.path.abspath(p)) for p in args.extra_asset]
+            # Reject raw/intermediate symlinks before resolving caller-relative paths.
+            notes_file = _anchor_raw_path_no_symlink(args.notes_file, "release notes file")
+            extra_assets = [_anchor_raw_path_no_symlink(p, "extra asset") for p in args.extra_asset]
             summary = publish_community_release(
                 cfg,
                 repo,
