@@ -21,7 +21,7 @@ Run scripts from `<skill-dir>/scripts/`. Keep all publishing, tagging, notarizat
 
 ## Hard Rules
 
-1. **Never publish, push tags, or modify remote releases without explicit user approval**: `prepare-release` stages verified assets locally in `build/` and prints what would be published; hand off release creation or tag pushes via `handoff.sh` only after approval.
+1. **Never publish, push tags, or modify remote releases without explicit user approval**: `prepare-release` stages verified assets locally in `build/` and prints what would be published. `publish-community` uploads a draft, checks GitHub-computed SHA-256 digests, and publishes `--latest` — run it (without `--dry-run`) or hand off release/tag commands via `handoff.sh` only after explicit user approval.
 2. **Never silently downgrade architectures on release builds**: Require all configured `app.archs` (`--require-universal` when building).
 3. **Never pass Sparkle private keys on CLI arguments**: Pass `--account <name>` for Keychain signing or pipe the Ed25519 key via `stdin` (`F-14`).
 4. **Fail closed on XProtect errors or Gatekeeper overrides (`F-12`, `F-13`)**:
@@ -40,6 +40,14 @@ Run scripts from `<skill-dir>/scripts/`. Keep all publishing, tagging, notarizat
 | 5. Assess distribution | `python3 <skill-dir>/scripts/macos-release.py --repo <dir> check-distribution <App-X.Y.Z.dmg>` | Verify leaf cert equality, library validation across all executables, `syspolicy_check`, and `spctl` |
 | 6. Sign update feed (if `updates.enabled`) | `python3 <skill-dir>/scripts/macos-release.py --repo <dir> make-appcast --account <name>` | Generate & Curve25519-verify `appcast.xml` via `verify-update.swift` (`F-14`) |
 | 7. Stage & check continuity | `python3 <skill-dir>/scripts/macos-release.py --repo <dir> prepare-release vX.Y.Z` | Verify monotonic version/build, previous release compatibility, ZIP leak rescan, Cask, SHA256SUMS, and bilingual notes |
+| 8. Publish Community release (after approval) | `python3 <skill-dir>/scripts/macos-release.py --repo <dir> publish-community vX.Y.Z --notes-file /tmp/whats-new.md [--title "..."] [--dry-run]` | Check clean tree & pushed `HEAD`, verify local `SHA256SUMS.txt`, merge notes into `build/release-notes-final.md`, upload draft, verify GitHub asset `digest` values, publish `--latest`, and confirm `releases/latest` |
+
+### Community One-Command Publish (`publish-community`)
+
+- **Authorization boundary**: Hard Rule #1 still applies. Preview the plan with `--dry-run` anytime, and run `publish-community` without `--dry-run` only after explicit user approval.
+- **No waiting for hosted macOS CI**: For Community Track releases, once the full local test suite passes on the released commit and `prepare-release` succeeds, publish directly instead of waiting in the GitHub Actions hosted macOS runner queue. If CI later catches a real failure, publish a fix with a higher version.
+- **Keep `--notes-file` outside the repo**: Pass a non-empty changelog file stored outside the repository (such as `/tmp/whats-new.md`) so it does not trigger the clean working tree check.
+- **Fail-closed remote verification**: If any uploaded asset's GitHub `digest` (`sha256:<hex>`) is missing or differs from the local build, `publish-community` exits non-zero and keeps the release as a private draft without calling `gh release edit`.
 
 For apps that opt in with `updates.deltaUpdates`, follow the [delta release checks](references/sparkle-and-continuity.md) (`F-19`). When preparing an authorized release handoff, include `SHA256SUMS.txt` and every asset listed in it. A signed feed may reference a `.delta` file alongside the full ZIP. Never collect patches by globbing previous builds.
 

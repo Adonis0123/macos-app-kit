@@ -700,3 +700,311 @@ def prepare_release(
         _promote_atomically([p for p in staged_outputs if p.parent == stage], out_build)
 
     return out_build
+
+
+COMMUNITY_NOTES_MARKER = "**Free Community build.**"
+_SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})  (.+)$")
+
+
+def merge_community_release_notes(template_text: str, notes_text: str) -> str:
+    """Insert changelog notes right before the Community Track installation section."""
+    body = notes_text.strip()
+    if not body:
+        raise ReleaseError("Release notes file is empty; pass a non-empty Markdown file via --notes-file.")
+    count = template_text.count(COMMUNITY_NOTES_MARKER)
+    if count != 1:
+        raise ReleaseError(
+            f"Expected {COMMUNITY_NOTES_MARKER!r} exactly once in release-notes.md (found {count}). "
+            "Re-run prepare-release for a Community Track build before publishing."
+        )
+    return template_text.replace(
+        COMMUNITY_NOTES_MARKER,
+        f"{body}\n\n### Installation · 安装\n\n{COMMUNITY_NOTES_MARKER}",
+        1,
+    )
+
+
+def _parse_and_verify_sha256sums(sums_path: Path, build_dir: Path) -> list[tuple[str, str, Path]]:
+    """Parse SHA256SUMS.txt and verify every listed file's local SHA-256 digest."""
+    if sums_path.is_symlink() or not sums_path.is_file():
+        raise ReleaseError(f"Missing or invalid checksums file: {sums_path}")
+    entries: list[tuple[str, str, Path]] = []
+    seen_names: set[str] = set()
+    for lineno, raw_line in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _SHA256SUMS_LINE_RE.fullmatch(line)
+        if not match:
+            raise ReleaseError(f"Invalid SHA256SUMS.txt format at line {lineno}: {raw_line!r}")
+        expected_hex = match.group(1).lower()
+        name = match.group(2)
+        if "/" in name or "\\" in name or name in {".", ".."} or Path(name).name != name:
+            raise ReleaseError(f"Invalid asset name in SHA256SUMS.txt at line {lineno}: {name!r}")
+        if name in seen_names:
+            raise ReleaseError(f"Duplicate asset entry in SHA256SUMS.txt: {name!r}")
+        seen_names.add(name)
+        asset_path = build_dir / name
+        if asset_path.is_symlink() or not asset_path.is_file():
+            raise ReleaseError(f"Missing or invalid release asset listed in SHA256SUMS.txt: {asset_path}")
+        actual_hex = _digest_sha256(asset_path).lower()
+        if actual_hex != expected_hex:
+            raise ReleaseError(
+                f"Local SHA-256 mismatch for {name}: expected {expected_hex}, got {actual_hex}"
+            )
+        entries.append((name, expected_hex, asset_path))
+    if not entries:
+        raise ReleaseError(f"SHA256SUMS.txt contains no release assets: {sums_path}")
+    return entries
+
+
+def _collect_community_assets(
+    cfg: dict[str, Any],
+    build_dir: Path,
+    sums_path: Path,
+    sums_entries: list[tuple[str, str, Path]],
+    extra_assets: Iterable[Path],
+) -> tuple[list[Path], dict[str, str]]:
+    """Collect deduplicated release assets and their verified local SHA-256 digests."""
+    ordered_assets: list[Path] = []
+    digests_by_name: dict[str, str] = {}
+    seen_resolved: dict[str, Path] = {}
+
+    def _add(path: Path, digest_hex: str | None = None) -> None:
+        resolved = path.resolve()
+        name = path.name
+        if name in seen_resolved:
+            if seen_resolved[name] == resolved:
+                return
+            raise ReleaseError(f"Duplicate asset filename {name!r}: {seen_resolved[name]} vs {resolved}")
+        seen_resolved[name] = resolved
+        ordered_assets.append(path)
+        digests_by_name[name] = (digest_hex if digest_hex is not None else _digest_sha256(resolved)).lower()
+
+    for _name, expected_hex, asset_path in sums_entries:
+        _add(asset_path, expected_hex)
+
+    _add(sums_path)
+
+    cask_cfg = cfg["packaging"]["homebrewCask"]
+    if cask_cfg["enabled"]:
+        cask_path = build_dir / f"{cask_cfg['token']}.rb"
+        if cask_path.is_symlink():
+            raise ReleaseError(f"Refusing symlinked Homebrew Cask file: {cask_path}")
+        if cask_path.is_file():
+            _add(cask_path)
+
+    for raw_extra in extra_assets:
+        extra_path = Path(raw_extra).resolve()
+        if not extra_path.is_file():
+            raise ReleaseError(f"Missing extra asset: {raw_extra}")
+        _add(extra_path)
+
+    return ordered_assets, digests_by_name
+
+
+def _run_checked_output(cmd: list[str], error_prefix: str) -> str:
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise ReleaseError(f"{error_prefix}: {detail}")
+    return proc.stdout
+
+
+def publish_community_release(
+    cfg: dict[str, Any],
+    repo_root: Path,
+    *,
+    tag: str,
+    notes_file: Path,
+    title: str | None = None,
+    build_dir: Path | None = None,
+    extra_assets: Iterable[Path] = (),
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Validate staged Community Track artifacts, merge notes, upload draft, verify digests, and publish."""
+    _parse_semver(tag)
+    if resolve_env(cfg, "NOTARIZE") == "1":
+        raise ReleaseError("publish-community is only for Community Track releases (NOTARIZE is enabled).")
+
+    repo_real = repo_root.resolve()
+    raw_build = build_dir if build_dir is not None else (repo_real / "build")
+    if raw_build.is_symlink():
+        raise ReleaseError(f"Refusing symlinked build directory: {raw_build}")
+    out_build = raw_build.resolve()
+    if not out_build.is_dir():
+        raise ReleaseError(f"Missing build directory: {out_build}")
+
+    notes_path = Path(notes_file).resolve()
+    if not notes_path.is_file():
+        raise ReleaseError(f"Missing release notes file: {notes_file}")
+    notes_text = notes_path.read_text(encoding="utf-8")
+    if not notes_text.strip():
+        raise ReleaseError("Release notes file is empty; pass a non-empty Markdown file via --notes-file.")
+
+    # Fail closed if the working tree has local changes so the release always matches one commit.
+    status_out = _run_checked_output(
+        ["git", "-C", str(repo_real), "status", "--porcelain"],
+        f"git status failed in {repo_real}",
+    )
+    if status_out.strip():
+        raise ReleaseError(
+            "Working tree has local changes. Commit or remove them first so the release matches one commit "
+            "(keep --notes-file outside the repository, e.g. /tmp/whats-new.md)."
+        )
+
+    commit = _run_checked_output(
+        ["git", "-C", str(repo_real), "rev-parse", "HEAD"],
+        f"Could not resolve git HEAD in {repo_real}",
+    ).strip()
+    if not commit:
+        raise ReleaseError(f"Could not resolve git HEAD in {repo_real}")
+
+    release_repo = resolve_env(cfg, "RELEASE_REPOSITORY") or cfg["app"]["repository"]
+    if not dry_run:
+        ls_remote = _run_checked_output(
+            ["git", "-C", str(repo_real), "ls-remote", "origin", "HEAD"],
+            "Could not query origin default branch HEAD",
+        )
+        remote_lines = [line.strip() for line in ls_remote.splitlines() if line.strip()]
+        remote_head = remote_lines[0].split()[0] if remote_lines else ""
+        if remote_head != commit:
+            raise ReleaseError(
+                f"Local HEAD ({commit[:12]}) does not match origin default branch HEAD ({remote_head[:12] or 'missing'}). "
+                "Push this commit to the default branch first."
+            )
+        existing = subprocess.run(
+            ["gh", "release", "view", tag, "--repo", release_repo],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if existing.returncode == 0:
+            raise ReleaseError(f"A release or draft for {tag} already exists in {release_repo}.")
+        existing_err = existing.stderr.strip()
+        if existing_err and "not found" not in existing_err.lower():
+            raise ReleaseError(f"Could not check whether release {tag} already exists in {release_repo}: {existing_err}")
+
+    sums_path = out_build / "SHA256SUMS.txt"
+    template_notes_path = out_build / "release-notes.md"
+    if template_notes_path.is_symlink() or not template_notes_path.is_file():
+        raise ReleaseError(f"Missing or invalid release notes template: {template_notes_path}")
+
+    sums_entries = _parse_and_verify_sha256sums(sums_path, out_build)
+    template_text = template_notes_path.read_text(encoding="utf-8")
+    expected_download_prefix = f"https://github.com/{release_repo}/releases/download/{tag}/"
+    if expected_download_prefix not in template_text:
+        raise ReleaseError(
+            f"build/release-notes.md does not match {release_repo} {tag}. Re-run prepare-release {tag} first."
+        )
+
+    merged_notes = merge_community_release_notes(template_text, notes_text)
+    assets, expected_digests = _collect_community_assets(cfg, out_build, sums_path, sums_entries, extra_assets)
+
+    final_notes_path = out_build / "release-notes-final.md"
+    if final_notes_path.is_symlink() or final_notes_path.is_dir():
+        raise ReleaseError(f"Invalid final release notes destination: {final_notes_path}")
+    with tempfile.TemporaryDirectory(dir=out_build, prefix=".release-notes-") as tmp:
+        staged_notes = Path(tmp) / final_notes_path.name
+        staged_notes.write_text(merged_notes, encoding="utf-8")
+        promote_files_atomically([(staged_notes, final_notes_path)])
+
+    app_name = cfg["app"]["name"]
+    version = tag[1:]
+    title_suffix = title.strip() if title and title.strip() else "Community Edition / 社区版"
+    release_title = f"{app_name} {version} · {title_suffix}"
+
+    create_cmd = [
+        "gh",
+        "release",
+        "create",
+        tag,
+        "--repo",
+        release_repo,
+        "--target",
+        commit,
+        "--draft",
+        "--title",
+        release_title,
+        "--notes-file",
+        str(final_notes_path),
+        *(str(p) for p in assets),
+    ]
+
+    result: dict[str, Any] = {
+        "tag": tag,
+        "repository": release_repo,
+        "commit": commit,
+        "title": release_title,
+        "notesFile": str(final_notes_path),
+        "assets": [str(p) for p in assets],
+        "createCommand": create_cmd,
+        "dryRun": dry_run,
+        "published": False,
+        "latestTag": None,
+    }
+    if dry_run:
+        return result
+
+    _run_checked_output(create_cmd, f"Failed to create draft release {tag} in {release_repo}")
+
+    # GitHub computes SHA-256 digests on upload; verify every asset before making the draft public.
+    assets_json = _run_checked_output(
+        ["gh", "release", "view", tag, "--repo", release_repo, "--json", "assets"],
+        f"Failed to read uploaded assets for draft {tag}; draft remains private",
+    )
+    try:
+        parsed_assets = json.loads(assets_json)
+    except json.JSONDecodeError as exc:
+        raise ReleaseError(
+            f"Invalid JSON from gh release view for draft {tag}; draft remains private: {exc}"
+        ) from exc
+    remote_assets_raw = parsed_assets.get("assets") if isinstance(parsed_assets, dict) else None
+    if not isinstance(remote_assets_raw, list):
+        raise ReleaseError(
+            f"Unexpected gh release view response for draft {tag}; draft remains private."
+        )
+
+    remote_digests: dict[str, str] = {}
+    for item in remote_assets_raw:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise ReleaseError(f"Malformed asset entry in gh release view for draft {tag}; draft remains private.")
+        name = item["name"]
+        if name in remote_digests:
+            raise ReleaseError(f"Duplicate remote asset {name!r} on draft {tag}; draft remains private.")
+        digest_val = item.get("digest")
+        remote_digests[name] = digest_val if isinstance(digest_val, str) else ""
+
+    for name, expected_hex in expected_digests.items():
+        expected_digest = f"sha256:{expected_hex}"
+        actual_digest = remote_digests.get(name)
+        if not actual_digest:
+            raise ReleaseError(
+                f"Uploaded asset {name!r} is missing or has no GitHub SHA-256 digest on draft {tag}. "
+                "The draft remains private. Delete the draft release and retry."
+            )
+        if actual_digest.lower() != expected_digest:
+            raise ReleaseError(
+                f"Uploaded asset {name!r} on GitHub differs from the local build "
+                f"(expected {expected_digest}, got {actual_digest}). "
+                "The draft remains private. Delete the draft release and retry."
+            )
+
+    _run_checked_output(
+        ["gh", "release", "edit", tag, "--repo", release_repo, "--draft=false", "--latest"],
+        f"Failed to publish draft release {tag} in {release_repo}",
+    )
+
+    latest_tag = _run_checked_output(
+        ["gh", "api", f"repos/{release_repo}/releases/latest", "--jq", ".tag_name"],
+        f"{tag} is public, but checking repos/{release_repo}/releases/latest failed; verify latest release on GitHub",
+    ).strip()
+    if latest_tag != tag:
+        raise ReleaseError(
+            f"{tag} is public, but releases/latest still points to {latest_tag or '<none>'}. "
+            f"Run `gh release edit {tag} --repo {release_repo} --latest` or mark {tag} as latest on GitHub."
+        )
+
+    result["published"] = True
+    result["latestTag"] = latest_tag
+    return result

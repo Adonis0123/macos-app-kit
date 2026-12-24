@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import plistlib
+import shlex
 import sys
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from macos_app_kit.release_prep import (
     make_appcast,
     notarize_item,
     prepare_release,
+    publish_community_release,
     render_homebrew_cask,
 )
 
@@ -105,6 +107,17 @@ def main() -> int:
     p_prep.add_argument("--evidence")
     p_prep.add_argument("--allow-cert-migration", action="store_true")
     p_prep.add_argument("--skip-github-checks", action="store_true", help="Skip live gh repo/release checks (dry-run)")
+
+    p_pub = sub.add_parser(
+        "publish-community",
+        help="Verify staged Community Track assets, upload draft, verify GitHub SHA-256 digests, and publish as latest",
+    )
+    p_pub.add_argument("tag")
+    p_pub.add_argument("--notes-file", required=True, help="Non-empty Markdown file with changelog notes (keep outside repo)")
+    p_pub.add_argument("--title", help="Optional release title suffix (defaults to 'Community Edition / 社区版')")
+    p_pub.add_argument("--build-dir")
+    p_pub.add_argument("--extra-asset", action="append", default=[], help="Additional asset file to upload (repeatable)")
+    p_pub.add_argument("--dry-run", action="store_true", help="Run all local checks and print publish plan without remote writes")
 
     args = parser.parse_args()
     repo = Path(args.repo).resolve()
@@ -205,6 +218,31 @@ def main() -> int:
                 for line in (out / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
                     if line.endswith(".delta"):
                         print(f"Include the signed update patch in the release: {line.split('  ', 1)[1]}")
+            return 0
+        if args.command == "publish-community":
+            # Resolve caller-supplied relative paths before any downstream repo-scoped operations.
+            notes_file = Path(args.notes_file).resolve()
+            extra_assets = [Path(p).resolve() for p in args.extra_asset]
+            summary = publish_community_release(
+                cfg,
+                repo,
+                tag=args.tag,
+                notes_file=notes_file,
+                title=args.title,
+                build_dir=build_dir,
+                extra_assets=extra_assets,
+                dry_run=args.dry_run,
+            )
+            if args.dry_run:
+                print(f"Dry run for {summary['tag']} ({summary['repository']} @ {summary['commit'][:12]}). Nothing was uploaded or published.")
+                print(f"Merged notes: {summary['notesFile']}")
+                print(f"Assets ({len(summary['assets'])}):")
+                for asset in summary["assets"]:
+                    print(f"  - {asset}")
+                print("Planned draft command:")
+                print(f"  {shlex.join(summary['createCommand'])}")
+            else:
+                print(f"Published {summary['tag']} to {summary['repository']} (latest: {summary['latestTag']}).")
             return 0
     except (ConfigError, PackagingError, DistributionError, ReleaseError, SigningError) as exc:
         print(f"error: {exc}", file=sys.stderr)

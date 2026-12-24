@@ -30,7 +30,7 @@ flowchart TD
     NotarizeDmg --> Check
     Check --> Appcast["make-appcast（可选，Ed25519 签发 appcast.xml）"]
     Appcast --> Prep["prepare-release vX.Y.Z（查旧版连续性，备齐 build/）"]
-    Prep --> Human["人工确认后推 tag 并发布 GitHub Release"]
+    Prep --> Human["人工确认后发布（publish-community 或推 tag）"]
     Human --> NewUser["新用户：下载 DMG 拖进 /Applications"]
     Human --> OldUser["老用户：Sparkle 按 appcast.xml 拉取 ZIP 自动更新"]
 ```
@@ -43,11 +43,13 @@ flowchart TD
 | 本地打包 | `macos-dev.py bundle` | 编译并清洗本机路径与 `LC_RPATH`（`F-09`、`F-17`）。由内向外签好全部组件（`F-06`） | `build/app.noindex/<App>.app` | 只留在本地 `build/` |
 | 本机安装 | `macos-dev.py install-dev` | 默认只编本机架构并继承 Sparkle 配置（`F-22`）。验签后原子替换，不丢 TCC 权限（`F-03`） | `/Applications/<App>.app` | 只替换本机 `/Applications` |
 | 发版打包与备料 | `bundle --require-universal` + `macos-release.py`（`package-dmg` → `check-distribution` → `make-appcast` → `prepare-release`） | 编齐全部架构，打 `.dmg` 与 `.zip`。跑完签名体检与旧版连续性校验，汇总发版文件 | `build/` | **不上传、不推 tag、不发 Release**，等人工确认 |
+| 社区版一键发布（确认后） | `macos-release.py publish-community vX.Y.Z --notes-file /tmp/whats-new.md [--title "..."] [--dry-run]` | 查干净工作树、已推送 `HEAD` 与本地 `SHA256SUMS.txt`；合并说明到 `build/release-notes-final.md`；建 draft 上传资产、核对 GitHub `digest`、切 `--latest` 并复查 `releases/latest` | `build/release-notes-final.md` + GitHub Release | `--dry-run` 只做本地预检；正式发布**必须先获主人明确授权** |
 
-两条衔接关系最容易理顺整条链路：
+三条衔接关系最容易理顺整条链路：
 
 - `bundle` 是共同上游。`install-dev` 为了快，默认只编当前电脑的架构。正式发版跑 `bundle --require-universal`，要求配好的架构（如 `arm64` 和 `x86_64`）全编齐。
-- **通过发行检查不等于已经发布**。`prepare-release` 跑完后，所有文件都在本地 `build/` 里。只有你确认并推 tag、传 GitHub Release 后，外部用户才看得到新版本。
+- **通过发行检查不等于已经发布**。`prepare-release` 跑完后，所有文件都在本地 `build/` 里。只有你明确授权运行 `publish-community` 或推 tag 发 Release，外部用户才看得到新版本。
+- **社区版本地测完即可直接发，不等托管 CI 排队**。在当前发布提交上跑完完整本地测试套件并通过 `prepare-release` 后，可直接用 `publish-community` 发布，不必苦等 GitHub Actions 的 macOS 托管构建机；若后续 CI 检出真实故障，再发更高版本修复。变更说明文件请放在仓库外（例如 `/tmp/whats-new.md`），避免触发干净工作树拦截。
 
 ## 3. 三套凭证与两条发版轨道
 
@@ -88,7 +90,8 @@ flowchart TD
 | `build/appcast.xml` | `make-appcast` | Sparkle 更新清单，含最新版本号、下载地址和 Ed25519 签名（`F-14`） |
 | `build/SHA256SUMS.txt` | `prepare-release` | 全部发行资产的 SHA-256 校验和 |
 | `build/<token>.rb` | `prepare-release` | 已过语法检查的 Homebrew Cask 配方（`F-15`） |
-| `build/release-notes.md` | `prepare-release` | 中英双语 Release Notes 草稿 |
+| `build/release-notes.md` | `prepare-release` | 中英双语 Release Notes 模板（下载链接与安装说明） |
+| `build/release-notes-final.md` | `publish-community` | 将 `--notes-file` 变更说明插入社区版安装说明前的最终发布文案 |
 | `evidence.plist`（按需） | `collect-distribution-evidence.sh` | 发版机改过 SIP 或 Gatekeeper 导致 XProtect 误报时，在洁净 Mac 采的只读证明（`F-13`） |
 
 ## 5. 人机边界：为什么 Agent 会中途停下来
@@ -101,7 +104,7 @@ flowchart TD
   2. 批准 macOS 钥匙串签名弹窗：`codesign` 签名时系统可能弹出安全输入。核对是 `codesign` 访问你的应用证书后在本机点允许，别把密码发进对话。
   3. 在系统设置开 TCC 权限：必选权限缺失或 `csreq` 不匹配时，`install-dev` 打印 `ACTION NEEDED:` 并以退出码 `2` 结束，等你手动勾选（`F-03`）。
   4. 管理高敏发版凭证：生成或轮换 Sparkle Ed25519 私钥、保存 Apple 公证 API Key。
-  5. 推 tag 与发布 GitHub Release：`prepare-release` 只做本地验收与备料，等你确认再发布。
+  5. 推 tag 与发布 GitHub Release：`prepare-release` 只做本地验收与备料；`publish-community` 可先用 `--dry-run` 做本地预检，真正上传和公开必须先获主人明确授权（若 GitHub 返回的任一资产 `digest` 缺失或不一致，立即中止并保持 draft 不公开）。
 
 ## 相关参考
 
