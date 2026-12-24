@@ -764,55 +764,65 @@ _COMMUNITY_INSTALL_BOUNDARY_RE = re.compile(
 )
 _SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})  (.+)$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_NON_404_HTTP_RE = re.compile(r"(?:\bHTTP\s+(?!404\b)[1-5]\d{2}\b|\"status\"\s*:\s*\"(?!404\")[1-5]\d{2}\")", re.IGNORECASE)
-_EXACT_HTTP_404_RE = re.compile(r"(?:\bHTTP\s+404\b|\"status\"\s*:\s*\"404\")", re.IGNORECASE)
-_EXACT_GH_RELEASE_NOT_FOUND_RE = re.compile(r"(?im)^(?:gh:\s*)?release not found\s*$")
+_HTTP_STATUS_CODE_RE = re.compile(r"\bHTTP(?:/[0-9]+(?:\.[0-9]+)?)?\s+([1-5][0-9]{2})\b", re.IGNORECASE)
+_JSON_STATUS_CODE_RE = re.compile(r'"status"\s*:\s*(?:"([1-5][0-9]{2})"|([1-5][0-9]{2})\b)')
+_EXACT_GH_RELEASE_NOT_FOUND_RE = re.compile(r"^(?:gh:\s*)?release not found$", re.IGNORECASE)
 _MACOS_SYSTEM_SYMLINK_ALIASES = frozenset({"/tmp", "/var", "/etc"})
 
 
 def _anchor_raw_path_no_symlink(raw: str | Path, label: str) -> Path:
-    """Anchor a caller-supplied path without lexical '..' collapse and reject any symlink component."""
+    """Strictly validate every path component without lexical '..' collapse and reject any symlink."""
     raw_path = Path(raw)
     if raw_path.is_absolute():
         cur = Path(raw_path.anchor)
-        for part in raw_path.parts[1:]:
-            cur = cur / part
-            if str(cur) in _MACOS_SYSTEM_SYMLINK_ALIASES:
-                continue
-            if cur.is_symlink():
-                raise ReleaseError(f"Refusing symlinked {label}: {raw}")
+        parts = raw_path.parts[1:]
         anchored = raw_path
     else:
-        base = Path.cwd()
-        cur = base
-        for part in raw_path.parts:
-            cur = cur / part
+        cur = Path.cwd()
+        parts = raw_path.parts
+        anchored = cur / raw_path
+
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        is_last = idx == len(parts) - 1
+        if not (raw_path.is_absolute() and str(cur) in _MACOS_SYSTEM_SYMLINK_ALIASES):
             if cur.is_symlink():
                 raise ReleaseError(f"Refusing symlinked {label}: {raw}")
-        anchored = base / raw_path
+        if not is_last and not cur.is_dir():
+            raise ReleaseError(f"Missing or non-directory intermediate path in {label}: {raw}")
+
     if str(anchored) not in _MACOS_SYSTEM_SYMLINK_ALIASES and anchored.is_symlink():
         raise ReleaseError(f"Refusing symlinked {label}: {raw}")
-    return anchored.resolve(strict=False)
+    try:
+        resolved = anchored.resolve(strict=True)
+    except OSError as exc:
+        raise ReleaseError(f"Missing or invalid {label}: {raw} ({exc})") from exc
+    if resolved.is_symlink():
+        raise ReleaseError(f"Refusing symlinked {label}: {raw}")
+    return resolved
 
 
 def _is_gh_api_404(proc: subprocess.CompletedProcess[str]) -> bool:
-    """Return True only when `gh api` failed specifically with HTTP 404 Not Found."""
+    """Return True only when `gh api` failed with authoritative HTTP 404 Not Found and no conflicting status."""
     if proc.returncode == 0:
         return False
     combined = f"{proc.stderr}\n{proc.stdout}".strip()
-    if not combined or _NON_404_HTTP_RE.search(combined):
+    if not combined or "not found" not in combined.lower():
         return False
-    return bool(_EXACT_HTTP_404_RE.search(combined)) and "not found" in combined.lower()
+    http_codes = set(_HTTP_STATUS_CODE_RE.findall(combined))
+    json_codes = {code for pair in _JSON_STATUS_CODE_RE.findall(combined) for code in pair if code}
+    all_codes = http_codes | json_codes
+    return all_codes == {"404"}
 
 
 def _is_gh_release_not_found(proc: subprocess.CompletedProcess[str]) -> bool:
-    """Return True only when `gh release view` failed with an exact release-not-found diagnostic."""
-    if proc.returncode == 0:
+    """Return True only when `gh release view` exits 1 with the sole single-line `release not found` diagnostic."""
+    if proc.returncode != 1:
         return False
     combined = f"{proc.stderr}\n{proc.stdout}".strip()
-    if not combined or _NON_404_HTTP_RE.search(combined):
+    if not combined or "\n" in combined or "\r" in combined:
         return False
-    return bool(_EXACT_GH_RELEASE_NOT_FOUND_RE.search(combined))
+    return bool(_EXACT_GH_RELEASE_NOT_FOUND_RE.fullmatch(combined))
 
 
 def merge_community_release_notes(template_text: str, notes_text: str) -> str:

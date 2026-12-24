@@ -385,6 +385,21 @@ class TestPublishCommunity(unittest.TestCase):
                     ["--notes-file", "whats-new.md", "--extra-asset", "symlink-dir/../caller-dir/bonus.txt"],
                     "Refusing symlinked extra asset",
                 ),
+                (
+                    "missing_intermediate_to_symlink_build",
+                    ["--build-dir", f"{caller_cwd}/missing-dir/../symlink-build", "--notes-file", "whats-new.md"],
+                    "Missing or non-directory intermediate path in build directory",
+                ),
+                (
+                    "missing_intermediate_to_symlink_notes",
+                    ["--notes-file", "missing-dir/../symlink-notes.md"],
+                    "Missing or non-directory intermediate path in release notes file",
+                ),
+                (
+                    "file_intermediate_to_symlink_extra",
+                    ["--notes-file", "whats-new.md", "--extra-asset", "bonus.txt/../symlink-extra.txt"],
+                    "Missing or non-directory intermediate path in extra asset",
+                ),
             ]
             for label, extra_cli, expected_err in symlink_cases:
                 with self.subTest(case=label):
@@ -567,16 +582,31 @@ class TestPublishCommunity(unittest.TestCase):
             self.assertIn("--skip-github-checks", str(ctx.exception))
 
     def test_http_404_and_release_not_found_parsers_are_strict(self) -> None:
-        # Exact HTTP 404 matches; 4048 or HTTP 503 with Not Found in body must NOT match
+        # Exact HTTP 404 matches; 4048, HTTP/2 503, or mixed HTTP/2 503 + JSON 404 must NOT match
         self.assertTrue(_is_gh_api_404(subprocess.CompletedProcess([], 1, "", "gh: Not Found (HTTP 404)\n")))
+        self.assertTrue(_is_gh_api_404(subprocess.CompletedProcess([], 1, "", "HTTP/2 404 Not Found\n")))
         self.assertTrue(_is_gh_api_404(subprocess.CompletedProcess([], 1, '{"message":"Not Found","status":"404"}', "")))
         self.assertFalse(_is_gh_api_404(subprocess.CompletedProcess([], 1, "", "error 4048: resource Not Found\n")))
         self.assertFalse(_is_gh_api_404(subprocess.CompletedProcess([], 1, "", "gh: Service Unavailable (HTTP 503): Not Found\n")))
+        self.assertFalse(
+            _is_gh_api_404(
+                subprocess.CompletedProcess([], 1, '{"message":"Not Found","status":"404"}', "HTTP/2 503 Service Unavailable\n")
+            )
+        )
+        self.assertFalse(
+            _is_gh_api_404(
+                subprocess.CompletedProcess([], 1, '{"message":"Not Found","status":503}', "gh: Not Found (HTTP 404)\n")
+            )
+        )
         self.assertFalse(_is_gh_api_404(subprocess.CompletedProcess([], 1, "", "")))
 
-        # Exact gh CLI release-not-found matches; HTTP 503 or prose containing substring must NOT match
+        # Exact single-line gh CLI release-not-found with exit 1 matches; multi-line or HTTP/2 503 mixed must NOT match
         self.assertTrue(_is_gh_release_not_found(subprocess.CompletedProcess([], 1, "", "release not found\n")))
         self.assertTrue(_is_gh_release_not_found(subprocess.CompletedProcess([], 1, "", "gh: release not found\n")))
+        self.assertFalse(_is_gh_release_not_found(subprocess.CompletedProcess([], 2, "", "release not found\n")))
+        self.assertFalse(
+            _is_gh_release_not_found(subprocess.CompletedProcess([], 1, "", "HTTP/2 503 Service Unavailable\nrelease not found\n"))
+        )
         self.assertFalse(
             _is_gh_release_not_found(subprocess.CompletedProcess([], 1, "", "HTTP 503 Service Unavailable\nrelease not found\n"))
         )
