@@ -333,32 +333,38 @@ def render_release_notes(
         )
     else:
         include_guide = cfg["packaging"]["dmg"]["includeOfflineGuide"]
-        en_guide_hint = (
-            f" (need help verifying without Terminal? Open **`{guide_name}`** inside the DMG to drag-and-drop verify SHA-256 offline)"
-            if include_guide
-            else ""
-        )
-        zh_guide_hint = (
-            f"（不想开终端核对校验值？双击 DMG 里的 **`{guide_name}`**，把安装包拖进去即可离线校验）"
-            if include_guide
-            else ""
-        )
+        en_guide_hint = f" See **`{guide_name}`** inside the open disk image for offline help." if include_guide else ""
+        zh_guide_hint = f"打开镜像后，可查看里面的 **`{guide_name}`** 获取离线帮助。" if include_guide else ""
         en_body = (
-            f"**Free Community build.** {app_name} is self-signed without Apple Developer Program membership ($99/yr, which includes notarization). "
-            "If macOS says it cannot verify the app, that only means Apple has not inspected it — not that malware was found.\n\n"
+            f"**Free Community build.** {app_name} is self-signed and not notarized by Apple. "
+            "macOS 15 and later (including macOS 26) may prompt twice.\n\n"
+            "Download the DMG directly from this release page in **Safari or Chrome**. "
+            "Avoid saving it in sandboxed Mac App Store versions of Feishu or WeChat. "
+            "They may set quarantine flag `0x0004`, which can block opening even after **Open Anyway**. "
+            "For `-10810` or `Operation not permitted`, download again in your browser.\n\n"
+            f'Before opening, run `shasum -a 256 "$HOME/Downloads/{app_name}.dmg"` and compare the result with '
+            "the DMG entry in `SHA256SUMS.txt`. **Stop and delete the file** if the checksum differs "
+            "or macOS reports damage or malware.\n\n"
             + (f"DMG SHA-256: {sha_line_en}" if sha_line_en else "")
-            + f"1. Open **{app_name}.dmg** and drag **{app_name}** into **Applications**{en_guide_hint}.\n"
-            + f"2. When macOS prompts on first launch, click **Done** (do not click *Move to Trash*).\n"
-            + f"3. Open **System Settings -> Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to **{app_name}** ([Apple official guide](https://support.apple.com/en-us/102445)).\n\n"
-            + "Stop immediately and delete the file if macOS warns that the file is damaged or contains malware.\n\n"
+            + f"1. Open **{app_name}.dmg**. If macOS cannot verify it, click **Done**. If you trust the source "
+            "and the checksum matches, open **System Settings → Privacy & Security**, scroll to **Security** and click "
+            f"**Open Anyway** next to **{app_name}.dmg**. Confirm when asked.{en_guide_hint}\n"
+            + f"2. Drag **{app_name}.app** to **Applications**, eject the disk image, then launch the app from Applications. "
+            f"If the same warning appears on first launch, click **Done**, then choose **Open Anyway** for **{app_name}** in the same settings. "
+            "[Apple’s guide](https://support.apple.com/en-us/102445)\n\n"
         )
         zh_body = (
-            f"**免费社区自签版**未加入 Apple Developer Program（每年 $99 会员费含公证能力）。首次打开若提示「无法验证」，仅表示 Apple 未检查过此文件，**不是**发现恶意软件。\n\n"
+            f"**免费社区自签版**。{app_name} 未经 Apple 公证。macOS 15 及以上版本（含 macOS 26）可能提示两次。\n\n"
+            "请用 **Safari 或 Chrome** 从本发布页直接下载 DMG。不要在 Mac App Store 版飞书、微信等沙盒聊天应用内保存安装包。"
+            "如果沙盒给文件加了 `0x0004` 隔离标记，点「仍要打开」后仍可能报 `-10810` 或 `Operation not permitted`。"
+            "遇到这种情况，请用浏览器重新下载。\n\n"
+            f'打开前，在终端运行 `shasum -a 256 "$HOME/Downloads/{app_name}.dmg"`，'
+            "将结果与 `SHA256SUMS.txt` 中该安装包的 SHA-256 逐位比对。校验值不符、系统提示文件已损坏或含恶意软件时，**请停止安装并删除文件**。\n\n"
             + sha_line_zh
-            + f"1. 打开 **{app_name}.dmg**，把 **{app_name}** 拖进「应用程序」并推出磁盘映像{zh_guide_hint}。\n"
-            + "2. 首次打开弹窗点 **「完成」**（不要点「移到废纸篓」）。\n"
-            + f"3. 打开 **「系统设置 → 隐私与安全性」**，滚到底部「安全性」，点 **{app_name}** 旁的 **「仍要打开」**（只需一次，详见 [Apple 官方说明](https://support.apple.com/en-us/102445)）。\n\n"
-            + "如果系统提示文件已损坏、包含恶意软件或校验值不一致，请立即停止并删除文件。\n"
+            + f"1. 打开 **{app_name}.dmg**。若系统提示「无法验证」，先点「完成」。确认来源可信且校验值一致后，"
+            f"打开「系统设置 → 隐私与安全性」，向下滚动到「安全性」，点 **{app_name}.dmg** 旁的「仍要打开」并确认。{zh_guide_hint}\n"
+            + f"2. 把 **{app_name}.app** 拖进「应用程序」，推出磁盘映像，再从「应用程序」启动。"
+            f"首次启动若出现相同提示，点「完成」，再到同一位置点 **{app_name}** 旁的「仍要打开」。[Apple 官方说明](https://support.apple.com/zh-cn/102445)\n"
         )
 
     return (

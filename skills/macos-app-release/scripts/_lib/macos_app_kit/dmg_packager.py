@@ -159,20 +159,20 @@ def _write_offline_install_guide(
         progress_bar_html = '<div class="progress-track" aria-hidden="true"><div id="progress-fill" class="progress-fill"></div></div>'
         hero_html = f"""  <section class="hero">
     <div class="hero-row">
-      <p class="hero-lead" data-lang="zh">采用项目自签名证书，首次打开时 macOS 会提示「无法验证」（<strong>并非恶意软件</strong>）。按下面 3 步，约 30 秒即可完成。</p>
-      <p class="hero-lead" data-lang="en">Self-signed free build: macOS shows an “unverified” prompt on first launch (<strong>not malware</strong>). Complete the 3 steps below in ~30 seconds.</p>
+      <p class="hero-lead" data-lang="zh">社区版采用自签名。macOS 可能提示两次，分别在打开 <strong>{esc_name}.dmg</strong> 和首次启动 <strong>{esc_name}.app</strong> 时。请用 Safari 或 Chrome 从发布页直接下载并核对 SHA-256，别在飞书或微信里保存安装包。</p>
+      <p class="hero-lead" data-lang="en">This build is self-signed. macOS may prompt twice, when you open <strong>{esc_name}.dmg</strong> and when you first launch <strong>{esc_name}.app</strong>. Download directly from the release page in Safari or Chrome and verify SHA-256. Avoid saving the DMG in Feishu or WeChat.</p>
     </div>
     <div class="why-wrap">
       <button id="why-toggle" class="text-disclosure" type="button" aria-expanded="false" aria-controls="why-panel">
-        <span data-lang="zh">为什么会被 macOS 拦一下？</span>
-        <span data-lang="en">Why does macOS prompt on first launch?</span>
+        <span data-lang="zh">为什么点了「仍要打开」还会被拦？</span>
+        <span data-lang="en">Why am I still blocked after “Open Anyway”?</span>
         {svg_chevron}
       </button>
       <div id="why-panel" class="collapse" data-open="false">
         <div class="collapse-inner">
           <div class="why-box">
-            <p data-lang="zh">Apple 的公证能力绑定在付费 <strong>Apple Developer Program</strong>（每年 $99 会员费含公证能力）中。免费社区版不走付费公证，因此 macOS Gatekeeper 会提示「无法验证」——这仅代表 Apple 未扫描过此文件，不代表发现病毒。你也可以在下方免费离线核对 SHA-256 校验值。</p>
-            <p data-lang="en">Apple notarization requires paid <strong>Apple Developer Program</strong> membership ($99/yr, which includes notarization). This free Community build is self-signed, so macOS Gatekeeper says it cannot verify the file — meaning Apple has not scanned it, not that malware was found. You can also verify its SHA-256 offline below.</p>
+            <p data-lang="zh">社区版未通过 Apple Developer Program 公证。允许打开 DMG 后，应用可能还需要单独确认。若遇到 <code>-10810</code> 或 <code>Operation not permitted</code>，聊天应用可能给文件加了 <code>0x0004</code> 隔离标记。请用浏览器重新下载并核对校验值。</p>
+            <p data-lang="en">This build is not notarized through the Apple Developer Program. macOS may ask you to approve the app separately from the DMG. If you see <code>-10810</code> or <code>Operation not permitted</code>, a chat app may have set quarantine flag <code>0x0004</code>. Download a fresh copy in your browser and verify the checksum.</p>
           </div>
         </div>
       </div>
@@ -206,8 +206,8 @@ def _write_offline_install_guide(
                 <span data-lang="en">Click “Done” — do not click “Move to Trash”</span>
               </h2>
             </div>
-            <p data-lang="zh">从「应用程序」首次双击打开时，macOS 会弹出无法验证提示。直接点蓝色 <strong>完成</strong> 按钮关闭弹窗即可——点「移到废纸篓」会删掉刚装好的应用。</p>
-            <p data-lang="en">On first launch from Applications, macOS shows an unverified warning. Click the blue <strong>Done</strong> button to dismiss it — clicking “Move to Trash” deletes the app.</p>
+            <p data-lang="zh">若应用正常启动，安装就完成了。仅当 macOS 提示「无法验证」时，点 <strong>完成</strong> 关闭弹窗，再按第 3 步操作。</p>
+            <p data-lang="en">If the app opens, you’re done. If macOS says it cannot verify the app, click <strong>Done</strong> and continue to Step 3.</p>
             <div class="step-actions">
               <button class="done-toggle" type="button" data-step-toggle="2" aria-pressed="false">
                 <span class="done-check">{svg_check}</span>
@@ -303,8 +303,8 @@ def _write_offline_install_guide(
                 <span data-lang="en">Click “Open Anyway” at the bottom of Settings</span>
               </h2>
             </div>
-            <p data-lang="zh">打开 <strong>系统设置 → 隐私与安全性</strong>，<strong>向下滚动到页面最底部</strong>「安全性」区域，点击 <strong>{esc_name}</strong> 旁边的 <strong>仍要打开</strong> 并输入开机密码。只需操作一次，以后直接打开。</p>
-            <p data-lang="en">Open <strong>System Settings → Privacy &amp; Security</strong>, <strong>scroll all the way down</strong> to Security, and click <strong>Open Anyway</strong> next to <strong>{esc_name}</strong>. You only do this once.</p>
+            <p data-lang="zh">确认来源可信且 SHA-256 一致后，打开 <strong>系统设置 → 隐私与安全性</strong>，向下滚动到「安全性」。点 <strong>{esc_name}</strong> 旁的 <strong>仍要打开</strong> 并确认。若系统拦截的是安装包，请对 <strong>{esc_name}.dmg</strong> 执行相同步骤。</p>
+            <p data-lang="en">If you trust the source and the SHA-256 matches, open <strong>System Settings → Privacy &amp; Security</strong> and scroll to Security. Click <strong>Open Anyway</strong> next to <strong>{esc_name}</strong> and confirm. If macOS blocks the disk image, do the same for <strong>{esc_name}.dmg</strong>.</p>
             <div class="step-actions">
               <a id="open-settings-btn" class="primary-cta" href="x-apple.systempreferences:com.apple.preference.security?General">
                 {svg_settings}
@@ -389,8 +389,8 @@ def _write_offline_install_guide(
         done_banner = f"""  <div id="all-done-banner" class="all-done-banner" hidden>
     <span class="all-done-ico">{svg_check}</span>
     <div>
-      <span data-lang="zh"><strong>全部完成！</strong>以后直接从「应用程序」打开 {esc_name} 即可，不会再弹窗拦截。</span>
-      <span data-lang="en"><strong>All set!</strong> From now on, open {esc_name} directly from Applications with no extra prompts.</span>
+      <span data-lang="zh"><strong>全部完成！</strong>请从「应用程序」打开 {esc_name}。</span>
+      <span data-lang="en"><strong>All set!</strong> Open {esc_name} from Applications.</span>
     </div>
   </div>"""
         redline_left_zh = "提示「Apple 无法验证此 App 是否包含恶意软件」属于免费自签名正常现象，按上方 3 步打开即可。"

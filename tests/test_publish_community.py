@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "shared"))
 
 from macos_app_kit.config import validate_config  # noqa: E402
+from macos_app_kit.dmg_packager import _write_offline_install_guide  # noqa: E402
 from macos_app_kit.release_prep import (  # noqa: E402
     STAGING_PROVENANCE_FILENAME,
     ReleaseError,
@@ -257,6 +258,32 @@ def _make_gh_handler(
 
 
 class TestPublishCommunity(unittest.TestCase):
+    def test_community_install_guidance_covers_both_prompts_and_browser_downloads(self) -> None:
+        cfg = _make_cfg()
+        repo = cfg["app"]["repository"]
+        notes = render_release_notes(cfg, repo, "v1.2.3", 123456, notarized=False)
+        en, zh = notes.split("\n---\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Help.html"
+            _write_offline_install_guide(path, "SampleApp", repo)
+            guide = path.read_text(encoding="utf-8")
+            _write_offline_install_guide(path, "SampleApp", repo, notarized=True)
+            self.assertNotIn("Feishu", path.read_text(encoding="utf-8"))
+
+        for lang, body, warning, action, chat in (
+            ("en", en, "may prompt twice", "Open Anyway", "Feishu"),
+            ("zh", zh, "可能提示两次", "仍要打开", "飞书"),
+        ):
+            localized = "\n".join(line for line in guide.splitlines() if f'data-lang="{lang}"' in line)
+            for source, text in (("notes", body), ("guide", localized)):
+                with self.subTest(lang=lang, source=source):
+                    self.assertNotRegex(text, r"只需(?:操作)?一次|only do this once|no extra prompts|不会再弹窗")
+                    for term in (warning, "SampleApp.dmg", "SampleApp.app", action, "Safari", "Chrome", chat, "SHA-256"):
+                        self.assertIn(term, text)
+            self.assertRegex(body, r"\n1\. .*SampleApp\.dmg.*\n2\. .*SampleApp\.app")
+            for term in ("0x0004", "-10810", "Operation not permitted", "shasum -a 256", "SHA256SUMS.txt"):
+                self.assertIn(term, body)
+
     def test_dry_run_merges_notes_collects_assets_and_makes_no_remote_calls(self) -> None:
         cfg = _make_cfg(cask_enabled=True)
         head_sha = "a" * 40
