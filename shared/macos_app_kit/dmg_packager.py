@@ -20,7 +20,7 @@ from typing import Any
 
 from .bundle import BundleError, app_output_path
 from .config import resolve_env, resolve_inside_repo
-from .macho_signing import is_developer_id_identity
+from .macho_signing import is_developer_id_identity, matching_identities
 
 
 class PackagingError(RuntimeError):
@@ -159,8 +159,8 @@ def _write_offline_install_guide(
         progress_bar_html = '<div class="progress-track" aria-hidden="true"><div id="progress-fill" class="progress-fill"></div></div>'
         hero_html = f"""  <section class="hero">
     <div class="hero-row">
-      <p class="hero-lead" data-lang="zh">社区版采用自签名。macOS 可能提示两次，分别在打开 <strong>{esc_name}.dmg</strong> 和首次启动 <strong>{esc_name}.app</strong> 时。请用 Safari 或 Chrome 从发布页直接下载并核对 SHA-256，别在飞书或微信里保存安装包。</p>
-      <p class="hero-lead" data-lang="en">This build is self-signed. macOS may prompt twice, when you open <strong>{esc_name}.dmg</strong> and when you first launch <strong>{esc_name}.app</strong>. Download directly from the release page in Safari or Chrome and verify SHA-256. Avoid saving the DMG in Feishu or WeChat.</p>
+      <p class="hero-lead" data-lang="zh">社区版采用自签名，未经 Apple 公证。首次启动 <strong>{esc_name}.app</strong> 时，macOS 会拦截，需要手动放行。请用 Safari 或 Chrome 从发布页直接下载 <strong>{esc_name}.dmg</strong> 并核对 SHA-256，别在飞书或微信里保存安装包。</p>
+      <p class="hero-lead" data-lang="en">This build is self-signed and not notarized by Apple. macOS blocks the first launch of <strong>{esc_name}.app</strong> until you approve it. Download <strong>{esc_name}.dmg</strong> directly from the release page in Safari or Chrome and verify SHA-256. Avoid saving it in Feishu or WeChat.</p>
     </div>
     <div class="why-wrap">
       <button id="why-toggle" class="text-disclosure" type="button" aria-expanded="false" aria-controls="why-panel">
@@ -171,8 +171,8 @@ def _write_offline_install_guide(
       <div id="why-panel" class="collapse" data-open="false">
         <div class="collapse-inner">
           <div class="why-box">
-            <p data-lang="zh">社区版未通过 Apple Developer Program 公证。允许打开 DMG 后，应用可能还需要单独确认。若遇到 <code>-10810</code> 或 <code>Operation not permitted</code>，聊天应用可能给文件加了 <code>0x0004</code> 隔离标记。请用浏览器重新下载并核对校验值。</p>
-            <p data-lang="en">This build is not notarized through the Apple Developer Program. macOS may ask you to approve the app separately from the DMG. If you see <code>-10810</code> or <code>Operation not permitted</code>, a chat app may have set quarantine flag <code>0x0004</code>. Download a fresh copy in your browser and verify the checksum.</p>
+            <p data-lang="zh">社区版未通过 Apple Developer Program 公证，所以首次启动需要手动放行。若放行后仍遇到 <code>-10810</code> 或 <code>Operation not permitted</code>，聊天应用可能给文件加了 <code>0x0004</code> 隔离标记。请用浏览器重新下载并核对校验值。</p>
+            <p data-lang="en">This build is not notarized through the Apple Developer Program, so the first launch needs your approval. If you still see <code>-10810</code> or <code>Operation not permitted</code>, a chat app may have set quarantine flag <code>0x0004</code>. Download a fresh copy in your browser and verify the checksum.</p>
           </div>
         </div>
       </div>
@@ -2240,6 +2240,32 @@ def create_zip_archive(app_path: Path, zip_path: Path) -> Path:
     return zip_path
 
 
+def dmg_sign_command(sign_identity: str, dmg_path: Path, *, notarized: bool) -> list[str] | None:
+    """Return the DMG `codesign` command, or None on the Community Track, whose image must stay unsigned.
+
+    An untrusted signature makes Gatekeeper block the image itself on open; an unsigned image mounts (F-23).
+    """
+    if not notarized:
+        return None
+    try:
+        listing = subprocess.run(
+            ["security", "find-identity", "-p", "codesigning"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PackagingError(f"Could not list signing identities to sign the DMG: {exc}") from exc
+    # Only require that a Developer ID certificate is among the matches; codesign itself refuses an ambiguous name.
+    if not any(cn.startswith("Developer ID Application:") for cn in matching_identities(sign_identity, listing).values()):
+        raise PackagingError(
+            f"The notarized track needs a Developer ID Application identity to sign the DMG, but {sign_identity!r} does not "
+            "select one in the keychain. Set MACOS_APP_SIGN_IDENTITY to its full name or SHA-1, or unset MACOS_APP_NOTARIZE."
+        )
+    cmd = ["codesign", "--force", "--sign", sign_identity]
+    if is_developer_id_identity(sign_identity):
+        cmd.append("--timestamp")
+    return [*cmd, str(dmg_path)]
+
+
 def package_dmg_and_zip(
     cfg: dict[str, Any],
     repo_root: Path,
@@ -2248,7 +2274,7 @@ def package_dmg_and_zip(
     build_dir: Path | None = None,
     python_exe: str | None = None,
 ) -> tuple[Path, Path]:
-    """Create signed DMG (via dmgbuild) and verified ZIP archive (F-11)."""
+    """Create DMG (via dmgbuild, signed only on the Developer ID Track) and verified ZIP archive (F-11, F-23)."""
     repo_real = repo_root.resolve()
     out_build = build_dir if build_dir is not None else repo_real / "build"
     app_path = app_output_path(cfg, out_build)
@@ -2337,6 +2363,7 @@ def package_dmg_and_zip(
             icon_locations[guide_file.name] = dmg_cfg["guidePos"]
 
         stage_dmg = stage / f"{app_name}.dmg"
+        sign_cmd = dmg_sign_command(sign_identity, stage_dmg, notarized=notarized_mode)
         cmd = [
             str(dmgbuild_bin),
             "-s",
@@ -2359,12 +2386,9 @@ def package_dmg_and_zip(
         cmd.extend([app_name, str(stage_dmg)])
         subprocess.run(cmd, stdout=sys.stderr, check=True)
 
-        if sign_identity and sign_identity != "-":
-            sign_cmd = ["codesign", "--force", "--sign", sign_identity]
-            if is_developer_id_identity(sign_identity):
-                sign_cmd.append("--timestamp")
-            sign_cmd.append(str(stage_dmg))
-            subprocess.run(sign_cmd, check=True)
+        if sign_cmd is not None:
+            if subprocess.run(sign_cmd, check=False).returncode != 0:
+                raise PackagingError(f"Could not sign the DMG with {sign_identity!r}; see the codesign error above.")
             subprocess.run(["codesign", "--verify", "--strict", str(stage_dmg)], check=True)
 
         subprocess.run(["hdiutil", "verify", str(stage_dmg)], capture_output=True, check=True)

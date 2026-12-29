@@ -363,6 +363,22 @@ def _lookup_identity_common_names(identity: str) -> list[str]:
     return names
 
 
+def matching_identities(identity: str, listing: str) -> dict[str, str]:
+    """Map lowercase SHA-1 to Common Name for each certificate `identity` selects in `security find-identity` output.
+
+    Mirrors codesign(1) as observed (F-02): names match case-insensitively and an exact name wins over a partial one.
+    More than one result means the identity is ambiguous.
+    """
+    if identity == "-":
+        return {}
+    needle = identity.lower()
+    rows = {sha1.lower(): cn for sha1, cn in re.findall(r'([0-9A-Fa-f]{40})\s+"(.*)"', listing)}
+    if SHA1_HEX_RE.fullmatch(identity):
+        return {sha1: cn for sha1, cn in rows.items() if sha1 == needle}
+    exact = {sha1: cn for sha1, cn in rows.items() if cn.lower() == needle}
+    return exact or {sha1: cn for sha1, cn in rows.items() if needle in cn.lower()}
+
+
 def is_developer_id_identity(identity: str) -> bool:
     if identity == "-":
         return False

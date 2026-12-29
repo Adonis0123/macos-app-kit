@@ -252,13 +252,15 @@ def _make_gh_handler(
                     return subprocess.CompletedProcess(cmd, 1, "", "gh: Not Found (HTTP 404)\n")
                 return subprocess.CompletedProcess(cmd, 0, f"{pre_publish_latest}\n", "")
             return subprocess.CompletedProcess(cmd, 0, f"{effective_post_latest}\n", "")
+        if cmd[:2] == ["codesign", "-dvv"]:
+            return subprocess.CompletedProcess(cmd, 1, "", f"{cmd[2]}: code object is not signed at all\n")
         raise AssertionError(f"Unexpected command: {cmd}")
 
     return handler
 
 
 class TestPublishCommunity(unittest.TestCase):
-    def test_community_install_guidance_covers_both_prompts_and_browser_downloads(self) -> None:
+    def test_community_install_guidance_covers_first_launch_approval_and_browser_downloads(self) -> None:
         cfg = _make_cfg()
         repo = cfg["app"]["repository"]
         notes = render_release_notes(cfg, repo, "v1.2.3", 123456, notarized=False)
@@ -271,8 +273,8 @@ class TestPublishCommunity(unittest.TestCase):
             self.assertNotIn("Feishu", path.read_text(encoding="utf-8"))
 
         for lang, body, warning, action, chat in (
-            ("en", en, "may prompt twice", "Open Anyway", "Feishu"),
-            ("zh", zh, "可能提示两次", "仍要打开", "飞书"),
+            ("en", en, "first launch", "Open Anyway", "Feishu"),
+            ("zh", zh, "首次启动", "仍要打开", "飞书"),
         ):
             localized = "\n".join(line for line in guide.splitlines() if f'data-lang="{lang}"' in line)
             for source, text in (("notes", body), ("guide", localized)):
@@ -314,8 +316,8 @@ class TestPublishCommunity(unittest.TestCase):
             self.assertTrue(summary["dryRun"])
             self.assertFalse(summary["published"])
             self.assertEqual(summary["title"], "SampleApp 1.2.3 · Faster startup")
-            self.assertEqual(len(seen_cmds), 2)
-            self.assertEqual(seen_cmds[0][-3:], ["status", "--porcelain", "--untracked-files=normal"])
+            self.assertEqual([cmd[0] for cmd in seen_cmds], ["git", "git", "codesign"])
+            self.assertEqual(seen_cmds[0][-3:],["status", "--porcelain", "--untracked-files=normal"])
             self.assertFalse(any(cmd[0] == "gh" for cmd in seen_cmds))
 
             final_notes = Path(summary["notesFile"])

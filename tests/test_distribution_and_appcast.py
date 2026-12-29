@@ -20,13 +20,17 @@ sys.path.insert(0, str(ROOT / "shared"))
 from macos_app_kit.config import ConfigError, validate_config  # noqa: E402
 from macos_app_kit.distribution_check import (  # noqa: E402
     DistributionError,
+    _reports_unsigned,
+    _require_configured_certificate,
     assess_policy_and_gatekeeper,
     check_dmg_distribution,
     load_attestation_evidence,
 )
+from macos_app_kit.macho_signing import matching_identities  # noqa: E402
 from macos_app_kit.dmg_packager import (  # noqa: E402
     PackagingError,
     _write_offline_install_guide,
+    dmg_sign_command,
     package_dmg_and_zip,
     promote_files_atomically,
 )
@@ -197,13 +201,83 @@ class TestDistributionAndAppcast(unittest.TestCase):
             with self.assertRaises(DistributionError):
                 load_attestation_evidence(ev, "abc123", expected_app_name="AppA.app", expected_bundle_id="io.example.appa")
 
-    def test_dmg_distribution_requires_valid_dmg_codesign_and_blocks_evidence_overwrite(self) -> None:
+    def test_dmg_is_signed_only_with_developer_id(self) -> None:
+        dmg = Path("App.dmg")
+        self.assertIsNone(dmg_sign_command("SampleApp Self-Signed Code Signing", dmg, notarized=False))
+        dev_id = "Developer ID Application: Acme Software (ABCDE12345)"
+        dev_row, local_row = f'  1) {"A" * 40} "{dev_id}"\n', f'  2) {"B" * 40} "ACME SOFTWARE Local Signing"\n'
+
+        def sign(identity: str, listing: str) -> list[str] | None:
+            found = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, listing if "encoding" in kw else listing.encode(), "")
+            with mock.patch("macos_app_kit.dmg_packager.subprocess.run", side_effect=found):
+                return dmg_sign_command(identity, dmg, notarized=True)
+
+        for identity in (dev_id, "A" * 40):
+            self.assertEqual(sign(identity, dev_row), ["codesign", "--force", "--sign", identity, "--timestamp", "App.dmg"])
+        # codesign, not this preflight, decides whether a name that also matches a local certificate is ambiguous.
+        for listing in (dev_row, dev_row + local_row):
+            self.assertEqual(sign("Acme Software", listing), ["codesign", "--force", "--sign", "Acme Software", "App.dmg"])
+        for identity, listing in ((dev_id, local_row), ("Acme Software", local_row), ("Acme Software", ""), ("-", dev_row)):
+            with self.subTest(identity=identity, listing=listing), self.assertRaisesRegex(PackagingError, "needs a Developer ID"):
+                sign(identity, listing)
+
+    def test_unsigned_dmg_report_must_match_exactly(self) -> None:
+        phrase = "code object is not signed at all"
+        dmg = Path(f"/tmp/{phrase}/App.dmg")
+        exact = f"{dmg}: {phrase}\n"
+        self.assertTrue(_reports_unsigned(dmg, 1, exact))
+        for code, stderr in (
+            (1, f"{dmg}: No such file or directory\n"),
+            (3, exact),
+            (1, exact + "Authority=Someone\n"),
+            (1, f"/tmp/Other.dmg: {phrase}\n"),
+            (1, ""),
+        ):
+            with self.subTest(code=code, stderr=stderr):
+                self.assertFalse(_reports_unsigned(dmg, code, stderr))
+
+    def test_community_app_certificate_is_pinned_to_configured_identity(self) -> None:
+        leaf, other = b"configured-leaf", b"other-leaf"
+        sha, other_sha = (hashlib.sha1(c).hexdigest().upper() for c in (leaf, other))
+        listing = f'  1) {sha} "App Signing" (CSSMERR_TP_NOT_TRUSTED)\n  2) {other_sha} "App Signing Old"\n'
+        self.assertEqual(set(matching_identities("App Signing", listing)), {sha.lower()})
+        self.assertEqual(set(matching_identities("app signing", listing)), {sha.lower()})
+        self.assertEqual(set(matching_identities("SIGNING OLD", listing)), {other_sha.lower()})
+        self.assertEqual(set(matching_identities(other_sha, listing)), {other_sha.lower()})
+        self.assertEqual(matching_identities("-", listing), {})
+        found = subprocess.CompletedProcess([], 0, stdout=listing, stderr="")
+        with mock.patch("macos_app_kit.distribution_check.subprocess.run", return_value=found):
+            _require_configured_certificate(Path("App.app"), leaf, "App Signing")
+            with self.assertRaisesRegex(DistributionError, "not signed by the configured identity"):
+                _require_configured_certificate(Path("App.app"), other, "App Signing")
+            with self.assertRaisesRegex(DistributionError, "unavailable in the keychain"):
+                _require_configured_certificate(Path("App.app"), leaf, "Missing Identity")
+        # Two certificates sharing a name: neither leaf may pass, but listing one certificate twice is not ambiguous.
+        same_name = f'  1) {sha} "App Signing"\n  2) {other_sha} "App Signing"\n'
+        for listed, ambiguous in ((same_name, True), (listing.replace('"App Signing"', '"App Signing New"'), True), (listing + listing, False)):
+            found = subprocess.CompletedProcess([], 0, stdout=listed, stderr="")
+            with self.subTest(listed=listed), mock.patch("macos_app_kit.distribution_check.subprocess.run", return_value=found):
+                if ambiguous:
+                    with self.assertRaisesRegex(DistributionError, "matches 2 different certificates.*SHA-1"):
+                        _require_configured_certificate(Path("App.app"), leaf, "App Signing")
+                else:
+                    _require_configured_certificate(Path("App.app"), leaf, "App Signing")
+
+    def test_dmg_distribution_checks_signature_per_track_and_blocks_evidence_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_dmg = Path(tmp) / "Unsigned-1.0.0.dmg"
             fake_dmg.write_bytes(b"not-a-signed-dmg")
             with self.assertRaises(DistributionError) as ctx:
-                check_dmg_distribution(fake_dmg, app_name="Unsigned", community=True)
+                check_dmg_distribution(fake_dmg, app_name="Unsigned", community=False)
             self.assertIn("DMG codesign --verify failed", str(ctx.exception))
+            with self.assertRaisesRegex(DistributionError, "hdiutil verify failed"):
+                check_dmg_distribution(fake_dmg, app_name="Unsigned", community=True)
+
+            signed_dmg = Path(tmp) / "Signed-1.0.0.dmg"
+            signed_dmg.write_bytes(b"not-a-signed-dmg")
+            subprocess.run(["codesign", "--sign", "-", str(signed_dmg)], capture_output=True, check=True)
+            with self.assertRaisesRegex(DistributionError, "must be unsigned"):
+                check_dmg_distribution(signed_dmg, app_name="Signed", community=True)
 
             # collect-distribution-evidence.sh must refuse overwriting input DMG with output plist
             res = subprocess.run(

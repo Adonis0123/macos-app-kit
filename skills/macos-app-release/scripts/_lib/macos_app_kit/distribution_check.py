@@ -17,6 +17,7 @@ from .macho_signing import (
     SigningError,
     codesign_details,
     is_macho_executable,
+    matching_identities,
     read_entitlements,
     resolve_bundled_dylib_links,
 )
@@ -24,6 +25,10 @@ from .macho_signing import (
 
 class DistributionError(RuntimeError):
     """Raised when DMG/app signing, policy assessment, or clean-Mac attestation blocks release."""
+
+
+class SignedCommunityDMGError(DistributionError):
+    """Raised for a self-signed Community Track DMG, which package-dmg must rebuild unsigned (F-23)."""
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -203,9 +208,9 @@ def extract_leaf_certificate(path: Path, *, community: bool) -> bytes:
         signing = proc.stderr.splitlines()
         leaf = Path(folder) / "signer0"
         if not leaf.is_file() or leaf.stat().st_size == 0:
-            raise DistributionError("Release blocked. A signing certificate is required for both DMG and app.")
+            raise DistributionError(f"Release blocked. A signing certificate is required for {path.name}.")
         if community and "TeamIdentifier=not set" not in signing:
-            raise DistributionError("Release blocked. Expected a self-signed Community Track build.")
+            raise DistributionError("Release blocked. Expected a self-signed Community Track build. For Developer ID, set MACOS_APP_NOTARIZE=1.")
         if not community and not any(line.startswith("Authority=Developer ID Application:") for line in signing):
             raise DistributionError("Release blocked. Expected a Developer ID Application signature.")
         return leaf.read_bytes()
@@ -259,7 +264,8 @@ def check_app_bundle(
     app_path: Path,
     *,
     community: bool,
-    installer_certificate: bytes,
+    installer_certificate: bytes | None,
+    community_identity: str | None = None,
     expected_app: Path | None = None,
     evidence: tuple[subprocess.CompletedProcess[bytes], subprocess.CompletedProcess[bytes], str] | None = None,
     evidence_path: Path | None = None,
@@ -278,7 +284,9 @@ def check_app_bundle(
     if verify.returncode != 0:
         raise DistributionError(f"Release blocked. codesign --verify failed: {verify.stderr.strip()}")
     leaf = extract_leaf_certificate(app_path, community=community)
-    if installer_certificate != leaf:
+    if community:
+        _require_configured_certificate(app_path, leaf, community_identity)
+    elif installer_certificate != leaf:
         raise DistributionError("Release blocked. Different certificates signed the DMG and the app.")
     check_library_validation_across_bundle(app_path, community=community)
 
@@ -320,11 +328,63 @@ def check_app_bundle(
             print("Gatekeeper denied the self-signed build with generic flags=0 (expected for unnotarized builds).")
 
 
+def _run_probe(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise DistributionError(f"Release blocked. Could not run {cmd[0]}: {exc}") from exc
+
+
+def _require_configured_certificate(app_path: Path, leaf: bytes, identity: str | None) -> None:
+    """Pin the app's leaf certificate to the configured identity; the unsigned DMG carries none to compare (F-23)."""
+    proc = _run_probe(["security", "find-identity", "-p", "codesigning"])
+    expected = matching_identities(identity, proc.stdout) if identity and proc.returncode == 0 else {}
+    if not expected:
+        raise DistributionError(f"Release blocked. Signing identity {identity!r} is unavailable in the keychain, so the app certificate cannot be checked.")
+    if len(expected) > 1:
+        raise DistributionError(
+            f"Release blocked. Signing identity {identity!r} matches {len(expected)} different certificates "
+            f"({', '.join(sorted(expected))}). Set signing.defaultIdentity or MACOS_APP_SIGN_IDENTITY to the SHA-1 of the right one."
+        )
+    if hashlib.sha1(leaf, usedforsecurity=False).hexdigest() not in expected:
+        raise DistributionError(
+            f"Release blocked. {app_path.name} is not signed by the configured identity {identity!r}. "
+            "Re-run macos-dev.py bundle, then package-dmg."
+        )
+
+
+def _reports_unsigned(path: Path, returncode: int, stderr: str) -> bool:
+    """Accept only codesign's exact unsigned report; exit 1 also covers missing files and other errors."""
+    return returncode == 1 and stderr.removesuffix("\n") == f"{path}: code object is not signed at all"
+
+
+def require_unsigned_dmg(dmg: Path) -> None:
+    """Block any signature on a Community Track DMG; Gatekeeper then blocks the image itself on open (F-23)."""
+    probe = _run_probe(["codesign", "-dvv", str(dmg)])
+    if probe.returncode == 0:
+        if "Authority=Developer ID Application:" in probe.stderr:
+            raise DistributionError(
+                f"Release blocked. {dmg.name} is signed with Developer ID but was checked under Community Track rules. "
+                "Set MACOS_APP_NOTARIZE=1 (or pass --notarized to check-distribution)."
+            )
+        raise SignedCommunityDMGError(
+            f"Release blocked. {dmg.name} carries a non-Developer ID signature, so macOS blocks the disk image itself on open, "
+            "before the app's own first-launch approval (F-23). A Community Track DMG must be unsigned. "
+            "Rebuild it with package-dmg, then repeat make-appcast (if you run it separately) and prepare-release. "
+            "The DMG SHA-256 changes, so collect clean-Mac evidence.plist again if you use it."
+        )
+    if not _reports_unsigned(dmg, probe.returncode, probe.stderr):
+        raise DistributionError(
+            f"Release blocked. Could not confirm the DMG is unsigned (codesign exit {probe.returncode}): {probe.stderr.strip()}"
+        )
+
+
 def check_dmg_distribution(
     dmg: Path,
     *,
     app_name: str,
     community: bool,
+    sign_identity: str | None = None,
     expected_app: Path | None = None,
     evidence_path: Path | None = None,
     main_exe_name: str | None = None,
@@ -339,16 +399,20 @@ def check_dmg_distribution(
         # Fail fast on DMG hash, appName, or host security settings before mounting.
         load_attestation_evidence(evidence_path, dmg_digest, expected_app_name=f"{app_name}.app")
 
-    dmg_verify = subprocess.run(
-        ["codesign", "--verify", "--strict", "--verbose=2", str(dmg)],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    if dmg_verify.returncode != 0:
-        raise DistributionError(f"Release blocked. DMG codesign --verify failed: {dmg_verify.stderr.strip()}")
-    leaf = extract_leaf_certificate(dmg, community=community)
+    leaf: bytes | None = None
+    if community:
+        require_unsigned_dmg(dmg)
+    else:
+        dmg_verify = subprocess.run(
+            ["codesign", "--verify", "--strict", "--verbose=2", str(dmg)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if dmg_verify.returncode != 0:
+            raise DistributionError(f"Release blocked. DMG codesign --verify failed: {dmg_verify.stderr.strip()}")
+        leaf = extract_leaf_certificate(dmg, community=community)
     hdi = subprocess.run(["hdiutil", "verify", str(dmg)], capture_output=True, text=True, check=False)
     if hdi.returncode != 0:
         raise DistributionError(f"Release blocked. hdiutil verify failed: {hdi.stderr.strip()}")
@@ -370,6 +434,7 @@ def check_dmg_distribution(
                 app_in_dmg,
                 community=community,
                 installer_certificate=leaf,
+                community_identity=sign_identity,
                 expected_app=expected_app,
                 evidence_path=evidence_path,
                 dmg_sha256=dmg_digest,

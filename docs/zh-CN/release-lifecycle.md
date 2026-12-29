@@ -56,7 +56,7 @@ flowchart TD
 发版日志里常同时出现签名证书、Apple 公证和更新包验签。它们是**三套彼此独立的机制**：
 
 1. 代码签名证书（Code Signing Certificate）：证明新版 `.app` 仍由同一开发者签发。macOS 的 TCC 隐私权限（辅助功能、录屏、输入监控）绑在证书决定的身份规则（`Designated Requirement`）上（`F-03`）。
-   - 本机开发和社区版发版共用登录钥匙串里的**同一张长期自签证书**（`F-02`、`F-03`）。主程序、嵌套面板（`Contents/Helpers/*.app`）、内嵌框架和 DMG 全部用它由内向外签（`F-06`）。
+   - 本机开发和社区版发版共用登录钥匙串里的**同一张长期自签证书**（`F-02`、`F-03`）。主程序、嵌套面板（`Contents/Helpers/*.app`）、内嵌框架全部用它由内向外签（`F-06`）。社区版 DMG 不签名，因为 macOS 会在打开自签 DMG 时直接拦截（`F-23`）。
    - 换证书会让旧权限失效，因此脚本禁止静默切换证书。
 2. Apple 公证（Notarization）：Apple 的云端扫描服务（`xcrun notarytool` + `xcrun stapler`），通过后把回执钉进 `.app` 和 `.dmg`。**只有付费 Developer ID 轨道才做公证**（`F-12`）。社区自签版跳过这一步，日志提示「未经 Apple 公证」属于正常结果。
 3. Sparkle 更新密钥（Ed25519 公私钥）：专门防止自动更新包被篡改（`F-14`）。公钥写进 `.app` 的 `Info.plist`（`SUPublicEDKey`）。私钥保存在发版机钥匙串或 CI 密钥里，用来签 `.zip`、`.delta` 和 `appcast.xml`。**它与代码签名证书无关**，免费的社区自签版照样能安全自动更新。

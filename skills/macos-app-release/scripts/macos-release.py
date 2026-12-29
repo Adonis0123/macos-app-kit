@@ -17,7 +17,7 @@ if str(LIB_DIR) not in sys.path:
 
 from macos_app_kit.bundle import app_output_path
 from macos_app_kit.config import ConfigError, load_config, resolve_env
-from macos_app_kit.distribution_check import DistributionError, check_dmg_distribution
+from macos_app_kit.distribution_check import DistributionError, SignedCommunityDMGError, check_dmg_distribution
 from macos_app_kit.dmg_packager import PackagingError, create_zip_archive, package_dmg_and_zip
 from macos_app_kit.macho_signing import SigningError, is_developer_id_identity, verify_identity_available
 from macos_app_kit.release_prep import (
@@ -74,7 +74,7 @@ def main() -> int:
 
     sub.add_parser("diagnose", help="Inspect release track, keys, and config readiness")
 
-    p_dmg = sub.add_parser("package-dmg", help="Build Finder-free signed DMG and round-trip verified ZIP")
+    p_dmg = sub.add_parser("package-dmg", help="Build Finder-free DMG (signed only with Developer ID) and round-trip verified ZIP")
     p_dmg.add_argument("--build-dir")
 
     p_vdmg = sub.add_parser("print-versioned-dmg", help="Print path to versioned DMG based on built Info.plist")
@@ -170,6 +170,7 @@ def main() -> int:
                 Path(args.dmg),
                 app_name=cfg["app"]["name"],
                 community=community,
+                sign_identity=resolve_env(cfg, "SIGN_IDENTITY") or cfg["signing"]["defaultIdentity"],
                 expected_app=expected,
                 evidence_path=ev,
                 main_exe_name=cfg["build"]["mainExecutable"]["name"],
@@ -252,6 +253,20 @@ def main() -> int:
             return 0
     except (ConfigError, PackagingError, DistributionError, ReleaseError, SigningError) as exc:
         print(f"error: {exc}", file=sys.stderr)
+        if isinstance(exc, SignedCommunityDMGError):
+            fix = ["python3", str(Path(__file__).resolve()), "--repo", str(repo)]
+            if cfg_path:
+                fix += ["--config", str(cfg_path)]
+            fix.append("package-dmg")
+            if args.command == "check-distribution":
+                # A downloaded DMG has no app beside it to repackage; fall back to --expected-app, else say it is unknown.
+                known = [Path(args.dmg).resolve().parent]
+                if args.expected_app:
+                    known.append(Path(args.expected_app).resolve().parent.parent)
+                build_dir = next((d for d in known if app_output_path(cfg, d).is_dir()), "<your build dir>")
+            if build_dir != repo / "build":
+                fix += ["--build-dir", str(build_dir)]
+            print(f"fix: {shlex.join(fix)}", file=sys.stderr)
         return 1
     return 1
 

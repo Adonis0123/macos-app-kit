@@ -17,7 +17,7 @@ Strict separation of bundle IDs, preferences, and signing identities across four
 _Avoid_: mixing preview and release identifiers
 
 **Inside-Out Code Signing**:
-Signing nested Mach-O executables, XPC services, helper apps, and frameworks from deepest nesting level outward before sealing the outer `.app` and `.dmg`, without passing `codesign --deep` (which overwrites component-specific entitlements).
+Signing nested Mach-O executables, XPC services, helper apps, and frameworks from deepest nesting level outward before sealing the outer `.app` (and the `.dmg` on the Developer ID Track, `F-23`), without passing `codesign --deep` (which overwrites component-specific entitlements).
 _Avoid_: `--deep` signing
 
 **Disable Library Validation**:

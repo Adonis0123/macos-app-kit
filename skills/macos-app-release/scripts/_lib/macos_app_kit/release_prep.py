@@ -19,7 +19,7 @@ from typing import Any, Iterable, NamedTuple
 
 from .bundle import app_output_path
 from .config import resolve_env, resolve_inside_repo
-from .distribution_check import check_dmg_distribution
+from .distribution_check import check_dmg_distribution, require_unsigned_dmg
 from .dmg_packager import promote_files_atomically
 from .install_dev import designated_requirement
 from .macho_signing import codesign_details, is_developer_id_identity, scan_bundle_leaked_paths
@@ -337,7 +337,7 @@ def render_release_notes(
         zh_guide_hint = f"打开镜像后，可查看里面的 **`{guide_name}`** 获取离线帮助。" if include_guide else ""
         en_body = (
             f"**Free Community build.** {app_name} is self-signed and not notarized by Apple. "
-            "macOS 15 and later (including macOS 26) may prompt twice.\n\n"
+            "On macOS 15 and later, you need to approve the app at first launch. Depending on the macOS version, the disk image may be blocked too.\n\n"
             "Download the DMG directly from this release page in **Safari or Chrome**. "
             "Avoid saving it in sandboxed Mac App Store versions of Feishu or WeChat. "
             "They may set quarantine flag `0x0004`, which can block opening even after **Open Anyway**. "
@@ -346,25 +346,24 @@ def render_release_notes(
             "the DMG entry in `SHA256SUMS.txt`. **Stop and delete the file** if the checksum differs "
             "or macOS reports damage or malware.\n\n"
             + (f"DMG SHA-256: {sha_line_en}" if sha_line_en else "")
-            + f"1. Open **{app_name}.dmg**. If macOS cannot verify it, click **Done**. If you trust the source "
-            "and the checksum matches, open **System Settings → Privacy & Security**, scroll to **Security** and click "
-            f"**Open Anyway** next to **{app_name}.dmg**. Confirm when asked.{en_guide_hint}\n"
-            + f"2. Drag **{app_name}.app** to **Applications**, eject the disk image, then launch the app from Applications. "
-            f"If the same warning appears on first launch, click **Done**, then choose **Open Anyway** for **{app_name}** in the same settings. "
+            + f"1. Open **{app_name}.dmg**, drag **{app_name}.app** to **Applications**, then eject the disk image.{en_guide_hint}\n"
+            + f"2. Launch **{app_name}.app** from Applications. When macOS says it cannot verify the app, click **Done**. "
+            "If you trust the source and the checksum matches, open **System Settings → Privacy & Security**, scroll to **Security**, "
+            f"click **Open Anyway** next to **{app_name}** and confirm. If macOS blocks the disk image too, approve it the same way. "
             "[Apple’s guide](https://support.apple.com/en-us/102445)\n\n"
         )
         zh_body = (
-            f"**免费社区自签版**。{app_name} 未经 Apple 公证。macOS 15 及以上版本（含 macOS 26）可能提示两次。\n\n"
+            f"**免费社区自签版**。{app_name} 未经 Apple 公证。在 macOS 15 及以上版本，首次启动需要手动放行；视系统版本而定，安装包也可能被拦截。\n\n"
             "请用 **Safari 或 Chrome** 从本发布页直接下载 DMG。不要在 Mac App Store 版飞书、微信等沙盒聊天应用内保存安装包。"
             "如果沙盒给文件加了 `0x0004` 隔离标记，点「仍要打开」后仍可能报 `-10810` 或 `Operation not permitted`。"
             "遇到这种情况，请用浏览器重新下载。\n\n"
             f'打开前，在终端运行 `shasum -a 256 "$HOME/Downloads/{app_name}.dmg"`，'
             "将结果与 `SHA256SUMS.txt` 中该安装包的 SHA-256 逐位比对。校验值不符、系统提示文件已损坏或含恶意软件时，**请停止安装并删除文件**。\n\n"
             + sha_line_zh
-            + f"1. 打开 **{app_name}.dmg**。若系统提示「无法验证」，先点「完成」。确认来源可信且校验值一致后，"
-            f"打开「系统设置 → 隐私与安全性」，向下滚动到「安全性」，点 **{app_name}.dmg** 旁的「仍要打开」并确认。{zh_guide_hint}\n"
-            + f"2. 把 **{app_name}.app** 拖进「应用程序」，推出磁盘映像，再从「应用程序」启动。"
-            f"首次启动若出现相同提示，点「完成」，再到同一位置点 **{app_name}** 旁的「仍要打开」。[Apple 官方说明](https://support.apple.com/zh-cn/102445)\n"
+            + f"1. 打开 **{app_name}.dmg**，把 **{app_name}.app** 拖进「应用程序」，再推出磁盘映像。{zh_guide_hint}\n"
+            + f"2. 从「应用程序」启动 **{app_name}.app**。系统提示「无法验证」时，先点「完成」。确认来源可信且校验值一致后，"
+            f"打开「系统设置 → 隐私与安全性」，向下滚动到「安全性」，点 **{app_name}** 旁的「仍要打开」并确认。"
+            "若系统连安装包也拦截，用同样的方法放行。[Apple 官方说明](https://support.apple.com/zh-cn/102445)\n"
         )
 
     return (
@@ -609,6 +608,7 @@ def prepare_release(
             candidate_dmg,
             app_name=app_name,
             community=not notarized,
+            sign_identity=resolve_env(cfg, "SIGN_IDENTITY") or cfg["signing"]["defaultIdentity"],
             expected_app=app_path,
             evidence_path=ev,
             main_exe_name=cfg["build"]["mainExecutable"]["name"],
@@ -1218,6 +1218,8 @@ def publish_community_release(
         expected_sums_names=expected_sums_names,
         dry_run=dry_run,
     )
+    # A staging record written before the unsigned-DMG rule still verifies, so probe the digest-checked file itself (F-23).
+    require_unsigned_dmg(out_build / f"{app_name}.dmg")
 
     merged_notes = merge_community_release_notes(template_text, notes_text)
     assets, expected_digests = _collect_community_assets(
