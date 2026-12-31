@@ -1,0 +1,5 @@
+interface:
+  display_name: "macOS Hotkey Conflict"
+  short_description: "Add or repair a global shortcut conflict warning in a macOS app"
+policy:
+  allow_implicit_invocation: false

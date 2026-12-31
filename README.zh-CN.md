@@ -8,13 +8,13 @@
 
 ## 安装
 
-安装全部两个技能（`macos-app-dev` 和 `macos-app-release`）：
+安装全部三个技能（`macos-app-dev`、`macos-app-release` 和 `macos-hotkey-conflict`）：
 
 ```sh
 npx skills add Adonis0123/macos-app-kit
 ```
 
-- 只装其中一项：`npx skills add Adonis0123/macos-app-kit --skill macos-app-dev`（或 `--skill macos-app-release`）（`F-16`）
+- 只装其中一项：`npx skills add Adonis0123/macos-app-kit --skill macos-app-dev`（或 `--skill macos-app-release`、`--skill macos-hotkey-conflict`）（`F-16`）
 - Claude Code 插件安装：
 
 ```text
@@ -22,7 +22,7 @@ npx skills add Adonis0123/macos-app-kit
 /plugin install macos-app-kit@macos-app-kit
 ```
 
-- 如果你的仓库本身已有 `skills/` 目录，`npx skills add` 可能会往里面生成链接；在 `.gitignore` 中加上无尾斜杠的 `skills/macos-app-dev` 和 `skills/macos-app-release` 即可忽略。
+- 如果你的仓库本身已有 `skills/` 目录，`npx skills add` 可能会往里面生成链接；在 `.gitignore` 中加上无尾斜杠的 `skills/macos-app-dev`、`skills/macos-app-release` 和 `skills/macos-hotkey-conflict` 即可忽略。
 
 ## 本地打包与发版关系总览
 
@@ -62,6 +62,7 @@ flowchart LR
 | --- | --- | --- |
 | [macos-app-dev](skills/macos-app-dev/SKILL.md) | 日常构建与本机安装 | 推断项目配置、初始化长期自签证书（`F-02`、`F-03`）、CLT 与 `AppTranslocation` 运行时守卫模板（`F-01`、`F-04`、`F-10`）、清洗 `LC_RPATH` 与 `$HOME`/`CARGO_HOME` 路径泄露（`F-09`、`F-17`）、由内向外签名（`F-05`、`F-06`）、隔离 `.preview` 快照对比（`F-07`、`F-08`）、多进程事务化 `install-dev` 与只读 `TCC.db` 检查 |
 | [macos-app-release](skills/macos-app-release/SKILL.md) | 打包与双轨发版 | 锁哈希 `dmgbuild` 制作无 Finder 干扰的 DMG 与 `ditto` 校验 ZIP（`F-11`）、严格 `syspolicy_check` 与 Gatekeeper 判定（`F-12`）、洁净机摘要绑定 `evidence.plist` 取证（`F-13`）、Apple 公证、Sparkle EdDSA 签名与 Curve25519 验签（`F-14`）、线上旧版渠道连续性校验、Homebrew Cask 渲染（`F-15`） |
+| [macos-hotkey-conflict](skills/macos-hotkey-conflict/SKILL.md) | 快捷键冲突提示，用 `/macos-hotkey-conflict` 手动调用 | 提供 Swift 模板，查独占快捷键的软件和 macOS 自己的快捷键（`F-24`、`F-25`），写明哪些冲突查不到（`F-26`），并用第二个进程验证提示真的会出现 |
 
 ## 每项目配置（`.agents/macos-app.json`）
 

@@ -8,8 +8,9 @@ Rules for AI agents and maintainers working on `macos-app-kit`. Terminology is d
 - `scripts/sync-shared.py` — copies `shared/macos_app_kit/` into `skills/*/scripts/_lib/macos_app_kit/` so each skill works standalone when installed individually via `npx skills add`. Run `--check` in CI.
 - `skills/macos-app-dev/` — daily Xcode-less macOS build, signing cert init, Launch Services preview/snapshots, and transactional `install-dev` skill.
 - `skills/macos-app-release/` — inside-out signing, Finder-free DMG packaging, distribution assessment, clean-Mac attestation, notarization, Sparkle EdDSA appcast, and Homebrew Cask release skill.
+- `skills/macos-hotkey-conflict/` — manual-only skill (`disable-model-invocation: true`) that adds or repairs a global shortcut conflict warning; a Swift template and a second-process probe, no shared Python.
 - `schemas/macos-app.v1.schema.json` — JSON Schema for consumer `.agents/macos-app.json` files. A breaking schema change gets a new `v2` file, never an incompatible in-place mutation.
-- `.claude-plugin/marketplace.json` — Claude Code plugin marketplace listing both skills (`"strict": false`). Never add `.claude-plugin/plugin.json`: with `"strict": false` and entry-level `skills`, Claude Code fails to load.
+- `.claude-plugin/marketplace.json` — Claude Code plugin marketplace listing all three skills (`"strict": false`). Never add `.claude-plugin/plugin.json`: with `"strict": false` and entry-level `skills`, Claude Code fails to load.
 - `docs/facts.md` — single source of truth for macOS, Apple Security, Sparkle, and Homebrew rules (`F-xx`).
 - `docs/release-lifecycle.md` & `docs/zh-CN/release-lifecycle.md` — bilingual end-to-end overview mapping preview, local bundling, local install, dual-track release packaging, credentials, artifacts, and human handoffs.
 - `docs/zh-CN/` — Chinese mirror of `skills/*/references/` and Chinese guides.

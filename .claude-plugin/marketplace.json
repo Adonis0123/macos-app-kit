@@ -13,11 +13,11 @@
       "name": "macos-app-kit",
       "source": "./",
       "strict": false,
-      "description": "Two skills: macos-app-dev covers Xcode-less CLT building, local code-signing certificate creation, TCC-preserving transactional install-dev, and isolated .preview snapshot regression; macos-app-release covers inside-out signing, Finder-free DMG packaging, clean-Mac policy attestation, Sparkle EdDSA continuity checks, Apple notarization, and Homebrew Cask rendering.",
+      "description": "Three skills: macos-app-dev covers Xcode-less CLT building, local code-signing certificate creation, TCC-preserving transactional install-dev, and isolated .preview snapshot regression; macos-app-release covers inside-out signing, Finder-free DMG packaging, clean-Mac policy attestation, Sparkle EdDSA continuity checks, Apple notarization, and Homebrew Cask rendering; macos-hotkey-conflict, run manually, adds or repairs a global shortcut conflict warning.",
       "homepage": "https://github.com/Adonis0123/macos-app-kit",
       "license": "MIT",
       "category": "development",
-      "skills": ["./skills/macos-app-dev", "./skills/macos-app-release"]
+      "skills": ["./skills/macos-app-dev", "./skills/macos-app-release", "./skills/macos-hotkey-conflict"]
     }
   ]
 }

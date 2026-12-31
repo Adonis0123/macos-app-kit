@@ -8,13 +8,13 @@ Reusable Golden Path skills and zero-dependency scripts for building, signing, p
 
 ## Install
 
-Install both skills (`macos-app-dev` and `macos-app-release`) into a project or globally:
+Install all three skills (`macos-app-dev`, `macos-app-release` and `macos-hotkey-conflict`) into a project or globally:
 
 ```sh
 npx skills add Adonis0123/macos-app-kit
 ```
 
-- Install one skill only: `npx skills add Adonis0123/macos-app-kit --skill macos-app-dev` (or `--skill macos-app-release`) (`F-16`)
+- Install one skill only: `npx skills add Adonis0123/macos-app-kit --skill macos-app-dev` (or `--skill macos-app-release`, `--skill macos-hotkey-conflict`) (`F-16`)
 - Claude Code plugin marketplace:
 
 ```text
@@ -22,7 +22,7 @@ npx skills add Adonis0123/macos-app-kit
 /plugin install macos-app-kit@macos-app-kit
 ```
 
-- Already have a `skills/` folder in your project? Add `skills/macos-app-dev` and `skills/macos-app-release` (no trailing `/`) to `.gitignore` if `npx skills add` places links there.
+- Already have a `skills/` folder in your project? Add `skills/macos-app-dev`, `skills/macos-app-release` and `skills/macos-hotkey-conflict` (no trailing `/`) to `.gitignore` if `npx skills add` places links there.
 
 ## Workflow Overview: Dev, Local Packaging, and Release
 
@@ -62,6 +62,7 @@ For the full dual-track diagram, every `build/` artifact's role, and every human
 | --- | --- | --- |
 | [macos-app-dev](skills/macos-app-dev/SKILL.md) | Daily build & local install | Project config inference, long-lived self-signed cert init (`F-02`, `F-03`), CLT & `AppTranslocation` runtime templates (`F-01`, `F-04`, `F-10`), `LC_RPATH` & `$HOME`/`CARGO_HOME` leak scrubbing (`F-09`, `F-17`), inside-out signing (`F-05`, `F-06`), isolated `.preview` snapshots (`F-07`, `F-08`), transactional multi-process `install-dev` + `TCC.db` check |
 | [macos-app-release](skills/macos-app-release/SKILL.md) | Packaging & direct release | Hash-pinned `dmgbuild` DMG + `ditto` ZIP (`F-11`), fail-closed `syspolicy_check` & Gatekeeper matrix (`F-12`), clean-Mac `evidence.plist` attestation (`F-13`), Apple notarization, Sparkle EdDSA `appcast.xml` + Curve25519 verification (`F-14`), previous release continuity checks, Homebrew Cask (`F-15`) |
+| [macos-hotkey-conflict](skills/macos-hotkey-conflict/SKILL.md) | Shortcut conflict warning, run manually with `/macos-hotkey-conflict` | Exclusive-owner probe and macOS shortcut lookup as a Swift template (`F-24`, `F-25`), limits of what an app can see (`F-26`), second-process probe to prove the warning appears |
 
 ## Project Configuration (`.agents/macos-app.json`)
 
