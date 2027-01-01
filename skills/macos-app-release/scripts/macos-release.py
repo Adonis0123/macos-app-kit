@@ -259,10 +259,10 @@ def main() -> int:
                 fix += ["--config", str(cfg_path)]
             fix.append("package-dmg")
             if args.command == "check-distribution":
-                # A downloaded DMG has no app beside it to repackage; fall back to --expected-app, else say it is unknown.
+                # An explicit --expected-app names the build to repackage; a downloaded DMG has no app beside it, so say it is unknown.
                 known = [Path(args.dmg).resolve().parent]
                 if args.expected_app:
-                    known.append(Path(args.expected_app).resolve().parent.parent)
+                    known.insert(0, Path(args.expected_app).resolve().parent.parent)
                 build_dir = next((d for d in known if app_output_path(cfg, d).is_dir()), "<your build dir>")
             if build_dir != repo / "build":
                 fix += ["--build-dir", str(build_dir)]

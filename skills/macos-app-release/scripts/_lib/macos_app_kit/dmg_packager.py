@@ -2255,13 +2255,15 @@ def dmg_sign_command(sign_identity: str, dmg_path: Path, *, notarized: bool) -> 
     except (OSError, subprocess.SubprocessError) as exc:
         raise PackagingError(f"Could not list signing identities to sign the DMG: {exc}") from exc
     # Only require that a Developer ID certificate is among the matches; codesign itself refuses an ambiguous name.
-    if not any(cn.startswith("Developer ID Application:") for cn in matching_identities(sign_identity, listing).values()):
+    matches = matching_identities(sign_identity, listing)
+    if not any(cn.startswith("Developer ID Application:") for cn in matches.values()):
         raise PackagingError(
             f"The notarized track needs a Developer ID Application identity to sign the DMG, but {sign_identity!r} does not "
             "select one in the keychain. Set MACOS_APP_SIGN_IDENTITY to its full name or SHA-1, or unset MACOS_APP_NOTARIZE."
         )
     cmd = ["codesign", "--force", "--sign", sign_identity]
-    if is_developer_id_identity(sign_identity):
+    # A SHA-1 identity keys `matches` directly, so the listing above already proves it is a Developer ID certificate.
+    if sign_identity.startswith("Developer ID Application:") or sign_identity.lower() in matches:
         cmd.append("--timestamp")
     return [*cmd, str(dmg_path)]
 
